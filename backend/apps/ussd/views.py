@@ -534,6 +534,9 @@ class USSDView(View):
     def _initiate_payment(self, uid, msisdn, session_id, state, phone, network):
         qty   = state.get('quantity', 1)
         total = state.get('total', 0)
+        # What the MoMo prompt charges = base + service fee (Payment.amount stays base)
+        from apps.payments.models import total_with_fee
+        charge_total = total_with_fee(total)
         ref   = f'USSD-{uuid.uuid4().hex[:12].upper()}'
         cand_name = state.get('cand_name', 'Voter')
 
@@ -585,7 +588,7 @@ class USSDView(View):
 
         ok = _trigger_momo_payment(
             msisdn=phone,
-            amount=total,
+            amount=charge_total,
             reference=ref,
             description=f'CelerVote: {qty} vote(s) for {cand_name}',
             account_name=account_name,

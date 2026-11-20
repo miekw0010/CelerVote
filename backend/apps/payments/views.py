@@ -11,7 +11,7 @@ from django.utils.decorators import method_decorator
 from django_ratelimit.decorators import ratelimit
 
 from apps.events.models import Event
-from .models import Payment, NaloCheckoutService
+from .models import Payment, NaloCheckoutService, calculate_fee, total_with_fee
 from .serializers import InitializePaymentSerializer, PaymentSerializer
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,11 @@ class InitializePaymentView(APIView):
 
         votes_count  = data.get('votes_count', 1)
         amount       = float(event.price_per_vote) * votes_count
+        # Service fee is added on top ONLY for what the voter is billed.
+        # Payment.amount (and therefore organizer revenue) stays the base amount.
+        base_amount   = event.price_per_vote * votes_count
+        service_fee   = calculate_fee(base_amount)
+        total_charged = total_with_fee(base_amount)
         reference    = f'EVOTE-{uuid.uuid4().hex[:12].upper()}'
         email        = data.get('email') or (request.user.email if request.user.is_authenticated else '')
         phone        = data.get('phone', '') or (getattr(request.user, 'phone', '') if request.user.is_authenticated else '')
@@ -82,14 +87,14 @@ class InitializePaymentView(APIView):
         result = nalo_checkout.create_checkout_session(
             order_id=reference,
             reference=reference,
-            amount_ghs=amount,
+            amount_ghs=total_charged,
             customer_name=customer_name,
             referral_url=referral_url,
             callback_url=callback_url,
             products=[{
                 'name':  f'{votes_count} vote(s) for {event.title}'[:120],
-                'count': votes_count,
-                'price': f'{float(event.price_per_vote):.2f}',
+                'count': 1,
+                'price': f'{float(total_charged):.2f}',
             }],
         )
 
@@ -102,6 +107,8 @@ class InitializePaymentView(APIView):
             'reference':    reference,
             'checkout_url': result['checkout_url'],
             'amount':       amount,
+            'service_fee':  float(service_fee),
+            'total_charged': float(total_charged),
             'currency':     event.currency,
         })
 

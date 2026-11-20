@@ -197,6 +197,7 @@ NALO_CLIENT_ID = config('NALO_CLIENT_ID', default='')
 NALO_CLIENT_SECRET = config('NALO_CLIENT_SECRET', default='')
 NALOPAY_MERCHANT_ID = config('NALOPAY_MERCHANT_ID', default='')
 BACKEND_URL = config('BACKEND_URL', default='https://celervote.up.railway.app')
+SERVICE_FEE_PERCENT = config('SERVICE_FEE_PERCENT', default='3')  # % added on top of every payment at checkout
 PAYSTACK_BASE_URL = config('PAYSTACK_BASE_URL', default='https://api.paystack.co')
 
 CLOUDINARY_STORAGE = {

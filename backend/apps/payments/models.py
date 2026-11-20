@@ -3,10 +3,26 @@ import hashlib
 import hmac
 import logging
 import requests
+from decimal import Decimal, ROUND_HALF_UP
 from django.conf import settings
 from django.db import models
 
 logger = logging.getLogger(__name__)
+
+
+# ── Transaction fee: added on top of the amount the customer is billed ────────
+# Payment.amount / Ticket.total_amount stay the base amount (organizer revenue
+# is unaffected). Rate = settings.SERVICE_FEE_PERCENT (default 3), rounded to
+# the nearest 0.01, halves up.
+def calculate_fee(amount):
+    base = Decimal(str(amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    rate = Decimal(str(getattr(settings, 'SERVICE_FEE_PERCENT', '3')))
+    return (base * rate / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+
+def total_with_fee(amount):
+    base = Decimal(str(amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    return base + calculate_fee(amount)
 
 
 class Payment(models.Model):

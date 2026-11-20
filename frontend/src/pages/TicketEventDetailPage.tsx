@@ -17,6 +17,14 @@ const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000/api/v1";
 
 const PAYSTACK_KEY = import.meta.env.VITE_PAYSTACK_PUBLIC_KEY || "";
 
+// Fee added on top of the ticket amount for what the Paystack popup charges.
+// MUST match SERVICE_FEE_PERCENT in the backend settings (default 3).
+const SERVICE_FEE_PERCENT = 3;
+const totalWithFee = (base: number): number => {
+  const p = Math.round(base * 100);
+  return (p + Math.round((p * SERVICE_FEE_PERCENT) / 100)) / 100;
+};
+
 declare global { interface Window { PaystackPop: any } }
 
 interface TicketTier {
@@ -328,7 +336,7 @@ ${blocks}
       const handler = window.PaystackPop.setup({
         key:      PAYSTACK_KEY,
         email:    buyerEmail || (buyerPhone.replace(/^\+/, "").replace(/\s/g, "") + "@celervote.com"),
-        amount:   Math.round(selectedTier.price * quantity * 100),
+        amount:   Math.round(totalWithFee(selectedTier.price * quantity) * 100),
         currency: "GHS",
         ref,
         metadata: { ticket_id: initData.ticket_id, buyer_name: buyerName },

@@ -5,6 +5,7 @@ from django.conf import settings
 from django.utils import timezone
 from django.db import transaction
 from .models import TicketEvent, TicketTier, Ticket
+from apps.payments.models import calculate_fee, total_with_fee
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,12 @@ def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_ph
     ticket.paystack_ref = reference
     ticket.save(update_fields=['paystack_ref'])
 
-    amount_kobo = int(float(tier.price) * quantity * 100)
+    # Customer is billed base + service fee. Ticket.total_amount stays the base
+    # price so organizer revenue is unaffected.
+    base_amount   = tier.price * quantity
+    service_fee   = calculate_fee(base_amount)
+    total_charged = total_with_fee(base_amount)
+    amount_kobo   = int(total_charged * 100)
 
     payload = {
         'email':     buyer_email,
@@ -72,6 +78,7 @@ def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_ph
             'buyer_name':  buyer_name,
             'buyer_phone': buyer_phone or '',
             'quantity':    quantity,
+            'service_fee': str(service_fee),
             'type':        'ticket_purchase',
         },
     }
@@ -95,6 +102,8 @@ def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_ph
         'authorization_url':   data['data']['authorization_url'],
         'access_code':         data['data']['access_code'],
         'amount':              float(tier.price) * quantity,
+        'service_fee':         float(service_fee),
+        'total_charged':       float(total_charged),
     }
 
 
