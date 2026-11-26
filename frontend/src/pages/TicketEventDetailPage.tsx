@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import confetti from "canvas-confetti";
 import { useParams, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
@@ -15,17 +15,13 @@ import { useToast } from "@/hooks/use-toast";
 
 const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000/api/v1";
 
-const PAYSTACK_KEY = import.meta.env.VITE_PAYSTACK_PUBLIC_KEY || "";
-
-// Fee added on top of the ticket amount for what the Paystack popup charges.
+// Fee added on top of the ticket amount for what the checkout charges.
 // MUST match SERVICE_FEE_PERCENT in the backend settings (default 3).
 const SERVICE_FEE_PERCENT = 3;
 const totalWithFee = (base: number): number => {
   const p = Math.round(base * 100);
   return (p + Math.round((p * SERVICE_FEE_PERCENT) / 100)) / 100;
 };
-
-declare global { interface Window { PaystackPop: any } }
 
 interface TicketTier {
   id: string; name: string; description: string; price: number;
@@ -59,16 +55,6 @@ function normalizePhone(raw: string): string {
   // Return with + prefix for anything else valid
   if (cleaned.length >= 7 && /^\d+$/.test(cleaned)) return "+" + cleaned;
   return raw; // Return original if can't normalize (let validation catch it)
-}
-
-function loadPaystack(): Promise<void> {
-  return new Promise((resolve) => {
-    if (window.PaystackPop) { resolve(); return; }
-    const s = document.createElement("script");
-    s.src = "https://js.paystack.co/v1/inline.js";
-    s.onload = () => resolve();
-    document.head.appendChild(s);
-  });
 }
 
 export default function TicketEventDetailPage() {
@@ -266,7 +252,23 @@ ${blocks}
     setStep("checkout");
   };
 
-  const verifyAndComplete = async (reference: string, silent = false) => {
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const checkoutTabRef = useRef<Window | null>(null);
+  const currentRefRef = useRef<string>("");
+
+  const stopPolling = () => {
+    if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+  };
+  useEffect(() => () => stopPolling(), []);
+
+  const celebrate = () => {
+    confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 }, colors: ["#01003c", "#C9A84C", "#ffffff", "#ffd700"] });
+    setTimeout(() => confetti({ particleCount: 50, spread: 90, origin: { y: 0.5, x: 0.2 }, colors: ["#01003c", "#C9A84C"] }), 250);
+    setTimeout(() => confetti({ particleCount: 50, spread: 90, origin: { y: 0.5, x: 0.8 }, colors: ["#01003c", "#C9A84C"] }), 500);
+  };
+
+  // Ask the backend whether the Nalo payment has landed. Returns true once tickets are issued.
+  const checkPayment = async (reference: string, silent: boolean): Promise<boolean> => {
     try {
       const vRes = await fetch(`${API}/tickets/purchase/verify/`, {
         method: "POST",
@@ -276,39 +278,38 @@ ${blocks}
       const vData = await vRes.json();
       if (!vRes.ok) throw new Error(vData.error || "Verification failed.");
       if (vData.status === "success" || vData.status === "already_paid") {
-        const allTickets = vData.tickets || (vData.ticket ? [vData.ticket] : []);
-        setConfirmedTickets(allTickets);
+        stopPolling();
+        try { if (checkoutTabRef.current && !checkoutTabRef.current.closed) checkoutTabRef.current.close(); } catch { /* ignore */ }
+        setConfirmedTickets(vData.tickets || (vData.ticket ? [vData.ticket] : []));
         setStep("success");
-        // 🎉 Confetti burst
-        confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 }, colors: ["#01003c", "#C9A84C", "#ffffff", "#ffd700"] });
-        setTimeout(() => confetti({ particleCount: 50, spread: 90, origin: { y: 0.5, x: 0.2 }, colors: ["#01003c", "#C9A84C"] }), 250);
-        setTimeout(() => confetti({ particleCount: 50, spread: 90, origin: { y: 0.5, x: 0.8 }, colors: ["#01003c", "#C9A84C"] }), 500);
-      } else {
-        if (!silent) {
-          toast({ title: "Verification Failed", description: vData.message || "Could not confirm payment.", variant: "destructive" });
-        }
-        setStep("checkout");
+        celebrate();
+        return true;
       }
-    } catch {
       if (!silent) {
-        toast({ title: "Check My Tickets", description: "Payment may have gone through. Check your tickets.", variant: "destructive" });
+        toast({ title: "Payment not confirmed yet", description: "If you've approved the MoMo prompt, wait a few seconds and try again.", variant: "destructive" });
       }
-      setStep("checkout");
+    } catch (e: any) {
+      if (!silent) {
+        toast({ title: "Could not verify payment", description: e?.message || "Check My Tickets in a moment.", variant: "destructive" });
+      }
     }
+    return false;
   };
 
-    const handlePaystack = async () => {
+  const handleCheckout = async () => {
     if (!selectedTier || !validate()) return;
     if (salesClosed) {
       toast({ title: "Sales closed", description: "Ticket sales have ended for this event.", variant: "destructive" });
       return;
     }
+
+    // Open the tab synchronously inside the click so the browser doesn't block it;
+    // we point it at the real Nalo checkout URL once the backend responds.
+    const tab = window.open("", "_blank");
+    checkoutTabRef.current = tab;
     setStep("processing");
 
     try {
-      await loadPaystack();
-
-      // Step 1: initiate on backend
       const token = localStorage.getItem("access_token") || "";
       const initRes = await fetch(`${API}/tickets/purchase/initiate/`, {
         method: "POST",
@@ -319,74 +320,55 @@ ${blocks}
         body: JSON.stringify({
           tier_id: selectedTier.id, quantity,
           buyer_name: buyerName, buyer_email: buyerEmail, buyer_phone: buyerPhone,
+          callback_url: window.location.href,
         }),
       });
       const initData = await initRes.json();
       if (!initRes.ok) throw new Error(initData.error || initData.detail || "Payment init failed.");
+      if (!initData.checkout_url) throw new Error("Payment provider did not return a checkout link.");
 
-      const ref = initData.reference;
-      let pollInterval: ReturnType<typeof setInterval> | null = null;
-      let verified = false;
+      currentRefRef.current = initData.reference;
+      if (tab && !tab.closed) {
+        tab.location.href = initData.checkout_url;
+      } else {
+        // Popup blocked — fall back to same-tab redirect after saving the reference.
+        sessionStorage.setItem(`celervote_pending_ticket_${slug}`, initData.reference);
+        window.location.href = initData.checkout_url;
+        return;
+      }
 
-      const stopPolling = () => {
-        if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
-      };
-
-      // Step 2: open Paystack
-      const handler = window.PaystackPop.setup({
-        key:      PAYSTACK_KEY,
-        email:    buyerEmail || (buyerPhone.replace(/^\+/, "").replace(/\s/g, "") + "@celervote.com"),
-        amount:   Math.round(totalWithFee(selectedTier.price * quantity) * 100),
-        currency: "GHS",
-        ref,
-        metadata: { ticket_id: initData.ticket_id, buyer_name: buyerName },
-
-        onSuccess: async (response: any) => {
-          verified = true;
-          stopPolling();
-          await verifyAndComplete(response.reference);
-        },
-
-      });
-
-      (window as any).__paystackRef = ref;
-      handler.openIframe();
-
-      // Poll every 5 seconds, max 12 times (1 minute total)
-      let pollCount = 0;
-      pollInterval = setInterval(async () => {
-        if (verified) { stopPolling(); return; }
-        pollCount++;
-        if (pollCount > 12) {
-          stopPolling();
-          if (!verified) setStep("checkout");
-          return;
-        }
-        try {
-          const checkRes = await fetch(`${API}/tickets/purchase/verify/`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ reference: ref }),
-          });
-          const check = await checkRes.json();
-          if (check.status === "success" || check.status === "already_paid") {
-            verified = true;
-            stopPolling();
-            const allTickets = check.tickets || (check.ticket ? [check.ticket] : []);
-            if (allTickets.length) setConfirmedTickets(allTickets);
-            setStep("success");
-            confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 }, colors: ["#01003c", "#C9A84C", "#ffffff", "#ffd700"] });
-            setTimeout(() => confetti({ particleCount: 50, spread: 90, origin: { y: 0.5, x: 0.2 }, colors: ["#01003c", "#C9A84C"] }), 250);
-            setTimeout(() => confetti({ particleCount: 50, spread: 90, origin: { y: 0.5, x: 0.8 }, colors: ["#01003c", "#C9A84C"] }), 500);
-          }
-        } catch { /* keep polling */ }
+      // Poll every 5 s for up to 3 min — webhook usually lands first, this is the backstop.
+      stopPolling();
+      let polls = 0;
+      pollRef.current = setInterval(async () => {
+        polls++;
+        if (polls > 36) { stopPolling(); setStep("checkout"); return; }
+        await checkPayment(initData.reference, true);
       }, 5000);
 
     } catch (err: any) {
+      try { if (tab && !tab.closed) tab.close(); } catch { /* ignore */ }
+      stopPolling();
       toast({ title: "Error", description: err.message || "Something went wrong.", variant: "destructive" });
       setStep("checkout");
     }
   };
+
+  // If we had to redirect in the same tab, pick the purchase back up on return.
+  useEffect(() => {
+    const pending = sessionStorage.getItem(`celervote_pending_ticket_${slug}`);
+    if (!pending) return;
+    sessionStorage.removeItem(`celervote_pending_ticket_${slug}`);
+    currentRefRef.current = pending;
+    setStep("processing");
+    let polls = 0;
+    pollRef.current = setInterval(async () => {
+      polls++;
+      if (polls > 36) { stopPolling(); setStep("checkout"); return; }
+      await checkPayment(pending, true);
+    }, 5000);
+    checkPayment(pending, true);
+  }, [slug]);
 
   if (loading) return (
     <div className="min-h-screen bg-background flex items-center justify-center">
@@ -558,7 +540,7 @@ ${blocks}
                   )}
                   <div className="mt-4 flex items-center gap-2 justify-center text-xs text-muted-foreground">
                     <ShieldCheck className="w-3.5 h-3.5 text-secondary" />
-                    Secured by Paystack · Instant QR delivery
+                    Secured by Nalo Pay · Instant QR delivery
                   </div>
                 </motion.div>
               )}
@@ -611,13 +593,13 @@ ${blocks}
                       🚫 Ticket sales have ended for this event
                     </div>
                   ) : (
-                    <Button onClick={handlePaystack} className="w-full cta-button h-12 font-bold mt-4 text-base">
+                    <Button onClick={handleCheckout} className="w-full cta-button h-12 font-bold mt-4 text-base">
                       Pay GHS {total.toLocaleString()} →
                     </Button>
                   )}
                   <div className="mt-3 flex items-center gap-2 justify-center text-xs text-muted-foreground">
                     <ShieldCheck className="w-3.5 h-3.5 text-secondary" />
-                    Secured by Paystack
+                    Secured by Nalo Pay
                   </div>
                 </motion.div>
               )}
@@ -627,20 +609,20 @@ ${blocks}
                   className="bg-card border border-border/30 rounded-2xl p-6 text-center space-y-5 py-10">
                   <div className="w-12 h-12 border-2 border-secondary border-t-transparent rounded-full animate-spin mx-auto" />
                   <div>
-                    <p className="font-semibold mb-1">Complete Payment in Popup</p>
-                    <p className="text-sm text-muted-foreground">A Paystack window has opened. Pay there and come back.</p>
+                    <p className="font-semibold mb-1">Complete Payment in the New Tab</p>
+                    <p className="text-sm text-muted-foreground">Approve the Mobile Money prompt on the payment page, then come back here. Your tickets appear automatically.</p>
                   </div>
                   <Button
                     onClick={async () => {
-                      const ref = (window as any).__paystackRef;
+                      const ref = currentRefRef.current;
                       if (!ref) return;
-                      await verifyAndComplete(ref, false);
+                      await checkPayment(ref, false);
                     }}
                     className="w-full cta-button font-semibold"
                   >
                     ✓ I've completed payment
                   </Button>
-                  <button onClick={() => setStep("checkout")} className="text-xs text-muted-foreground hover:text-foreground underline transition">
+                  <button onClick={() => { stopPolling(); setStep("checkout"); }} className="text-xs text-muted-foreground hover:text-foreground underline transition">
                     Cancel and go back
                   </button>
                 </motion.div>

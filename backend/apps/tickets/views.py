@@ -79,6 +79,9 @@ class InitiateTicketPaymentView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         data = serializer.validated_data
+        backend_url  = getattr(settings, 'BACKEND_URL', '') or request.build_absolute_uri('/').rstrip('/')
+        callback_url = f'{backend_url}/api/v1/payments/webhook/nalo-checkout/'
+        referral_url = request.data.get('callback_url') or request.META.get('HTTP_ORIGIN') or request.build_absolute_uri('/')
         try:
             result = initiate_ticket_payment(
                 tier_id     = data['tier_id'],
@@ -87,11 +90,14 @@ class InitiateTicketPaymentView(APIView):
                 buyer_email = data['buyer_email'],
                 buyer_phone = data.get('buyer_phone', ''),
                 user        = request.user if request.user.is_authenticated else None,
+                callback_url = callback_url,
+                referral_url = referral_url,
             )
             return Response(result, status=status.HTTP_201_CREATED)
         except ValueError as e:
             return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
+            logger.error(f'Ticket payment init crashed: {e}', exc_info=True)
             return Response({'error': 'Payment initialization failed.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -148,7 +154,9 @@ class VerifyTicketPaymentView(APIView):
                 'ticket':  TicketSerializer(tickets_list[0]).data,
             })
         else:
-            return Response({'status': 'failed', 'message': result}, status=status.HTTP_400_BAD_REQUEST)
+            # Not confirmed yet (MoMo approval can lag) — report "pending" so the
+            # frontend keeps polling instead of treating it as a hard failure.
+            return Response({'status': 'pending', 'message': result}, status=status.HTTP_200_OK)
 
 
 # ── My Tickets ────────────────────────────────────────────────────────────────

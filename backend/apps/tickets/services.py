@@ -5,16 +5,17 @@ from django.conf import settings
 from django.utils import timezone
 from django.db import transaction
 from .models import TicketEvent, TicketTier, Ticket
-from apps.payments.models import calculate_fee, total_with_fee
+from decimal import Decimal
+from apps.payments.models import calculate_fee, total_with_fee, NaloCheckoutService
 
 logger = logging.getLogger(__name__)
 
-PAYSTACK_SECRET = settings.PAYSTACK_SECRET_KEY
-PAYSTACK_BASE   = settings.PAYSTACK_BASE_URL
+nalo_checkout = NaloCheckoutService()
 
 
-def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_phone, user):
-    """Create a pending ticket order and initialize Paystack payment."""
+def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_phone, user,
+                            callback_url='', referral_url=''):
+    """Create a pending ticket order and open a Nalo hosted-checkout session."""
     tier  = TicketTier.objects.select_related('event').get(id=tier_id)
     event = tier.event
 
@@ -37,8 +38,8 @@ def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_ph
     if tier.tickets_remaining < quantity:
         raise ValueError(f'Only {tier.tickets_remaining} tickets remaining.')
 
-    # Create ONE pending order ticket — will be split into individual tickets on payment success
-    # If no email provided, generate a dummy from phone for Paystack
+    # Create ONE pending order ticket — will be split into individual tickets on payment success.
+    # If no email provided, generate a dummy from phone.
     if not buyer_email:
         phone_clean = (buyer_phone or '').replace('+', '').replace(' ', '')
         buyer_email = f'{phone_clean}@celervote.com'
@@ -55,7 +56,7 @@ def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_ph
     )
 
     reference           = f"TKT-{uuid.uuid4().hex[:12].upper()}"
-    ticket.paystack_ref = reference
+    ticket.paystack_ref = reference          # column is reused for any provider's reference
     ticket.save(update_fields=['paystack_ref'])
 
     # Customer is billed base + service fee. Ticket.total_amount stays the base
@@ -63,63 +64,69 @@ def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_ph
     base_amount   = tier.price * quantity
     service_fee   = calculate_fee(base_amount)
     total_charged = total_with_fee(base_amount)
-    amount_kobo   = int(total_charged * 100)
 
-    payload = {
-        'email':     buyer_email,
-        'amount':    amount_kobo,
-        'reference': reference,
-        'currency':  'GHS',
-        'metadata': {
-            'ticket_id':   str(ticket.id),
-            'ticket_code': ticket.ticket_code,
-            'tier_name':   tier.name,
-            'event_title': tier.event.title,
-            'buyer_name':  buyer_name,
-            'buyer_phone': buyer_phone or '',
-            'quantity':    quantity,
-            'service_fee': str(service_fee),
-            'type':        'ticket_purchase',
-        },
-    }
+    result = nalo_checkout.create_checkout_session(
+        order_id      = reference,
+        reference     = reference,
+        amount_ghs    = total_charged,
+        customer_name = buyer_name or 'Customer',
+        referral_url  = referral_url,
+        callback_url  = callback_url,
+        products      = [{
+            'name':  f'{quantity} x {tier.name} ticket(s) - {event.title}'[:120],
+            'count': 1,
+            'price': f'{float(total_charged):.2f}',
+        }],
+    )
 
-    headers = {
-        'Authorization': f'Bearer {PAYSTACK_SECRET}',
-        'Content-Type':  'application/json',
-    }
-
-    res  = requests.post('https://api.paystack.co/transaction/initialize', json=payload, headers=headers)
-    data = res.json()
-
-    if not data.get('status'):
+    if not result.get('success'):
         ticket.delete()
-        raise ValueError(data.get('message', 'Payment initialization failed.'))
+        raise ValueError(result.get('error') or 'Payment initialization failed.')
 
     return {
-        'ticket_id':           str(ticket.id),
-        'ticket_code':         ticket.ticket_code,
-        'reference':           reference,
-        'authorization_url':   data['data']['authorization_url'],
-        'access_code':         data['data']['access_code'],
-        'amount':              float(tier.price) * quantity,
-        'service_fee':         float(service_fee),
-        'total_charged':       float(total_charged),
+        'ticket_id':     str(ticket.id),
+        'ticket_code':   ticket.ticket_code,
+        'reference':     reference,
+        'checkout_url':  result['checkout_url'],
+        'amount':        float(tier.price) * quantity,
+        'service_fee':   float(service_fee),
+        'total_charged': float(total_charged),
     }
 
 
-def verify_ticket_payment(reference):
-    """Verify payment with Paystack and create one individual ticket per quantity purchased."""
-    headers = {'Authorization': f'Bearer {PAYSTACK_SECRET}'}
-    res     = requests.get(f'https://api.paystack.co/transaction/verify/{reference}', headers=headers)
-    data    = res.json()
+def verify_ticket_payment(reference, webhook_payload=None):
+    """
+    Confirm a ticket payment with Nalo and create one individual ticket per quantity purchased.
 
-    if not data.get('status') or data['data']['status'] != 'success':
-        return None, "Payment verification failed."
-
+    `webhook_payload` is passed by the Nalo webhook. A COMPLETED webhook whose amount
+    matches what we billed is accepted directly; anything else is confirmed by asking
+    Nalo's status endpoint, so a bare/forged call can never mint tickets.
+    Returns (tickets, "success" | "already_paid") or (None, <message>).
+    """
     try:
         order = Ticket.objects.select_related('tier__event', 'buyer').get(paystack_ref=reference)
     except Ticket.DoesNotExist:
         return None, "Ticket not found."
+
+    if order.status != 'paid':
+        expected = total_with_fee(order.tier.price * order.quantity)
+        confirmed = False
+
+        if webhook_payload and str(webhook_payload.get('status', '')).upper() == 'COMPLETED':
+            try:
+                paid = Decimal(str(webhook_payload.get('amount', '0')))
+                confirmed = paid >= expected
+                if not confirmed:
+                    logger.warning(f'Ticket webhook amount mismatch ref={reference} paid={paid} expected={expected}')
+            except Exception:
+                confirmed = False
+
+        if not confirmed:
+            result = nalo_checkout.check_status(order_id=reference)
+            confirmed = bool(result.get('success') and str(result.get('status', '')).upper() == 'COMPLETED')
+
+        if not confirmed:
+            return None, "Payment not confirmed yet."
 
     if order.status == 'paid':
         # Return all tickets belonging to this order (order ticket + any extras)

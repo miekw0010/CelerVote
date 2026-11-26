@@ -227,6 +227,21 @@ class NaloCheckoutWebhookView(APIView):
         if not reference:
             return Response({'status': 'error', 'message': 'reference missing'}, status=400)
 
+        # ── Ticket purchases live in the tickets app (no Payment row) ──────
+        # They MUST be handled before the Payment lookup below, otherwise every
+        # ticket webhook 404s with "reference not found" and no ticket is issued.
+        from apps.tickets.models import Ticket as TicketModel
+        if TicketModel.objects.filter(paystack_ref=reference).exists():
+            if status == 'COMPLETED':
+                try:
+                    from apps.tickets.services import verify_ticket_payment
+                    tickets, result = verify_ticket_payment(reference, webhook_payload=payload)
+                    logger.info(f'Nalo checkout webhook: ticket ref={reference} result={result}')
+                except Exception as e:
+                    logger.error(f'Nalo checkout webhook: ticket verify failed for {reference}: {e}', exc_info=True)
+                    return Response({'status': 'error', 'message': 'ticket processing failed'}, status=500)
+            return Response({'status': 'ok'})
+
         try:
             payment = Payment.objects.get(reference=reference)
         except Payment.DoesNotExist:
@@ -272,15 +287,6 @@ class NaloCheckoutWebhookView(APIView):
                         logger.warning(f'Nalo checkout webhook: cast_vote returned error for ref={reference}: {result.get("error")}')
                 except Exception as exc:
                     logger.error(f'Nalo checkout webhook: exception casting vote for ref={reference}: {exc}')
-
-        # ── 3. Handle ticket purchases ────────────────────────────────────────
-        from apps.tickets.models import Ticket as TicketModel
-        from apps.tickets.services import verify_ticket_payment
-        if TicketModel.objects.filter(paystack_ref=reference, status='pending').exists():
-            try:
-                verify_ticket_payment(reference)
-            except Exception as e:
-                logger.error(f'Nalo checkout webhook: ticket verify failed for {reference}: {e}')
 
         return Response({'status': 'ok'})
 

@@ -250,8 +250,14 @@ class VoteCaster:
         # ── Send vote confirmation email + SMS ──
         candidate_names = ", ".join([c.name for c in candidates])
 
-        voter_email = getattr(self.voter, 'email', None) or session.voter_email
-        if voter_email and not voter_email.endswith('@phone.evoting.local'):
+        # Recipient = the PERSON WHO VOTED, never whichever account happens to be
+        # attached to the request/session. For paid votes that is the contact on the
+        # Payment record: otherwise a logged-in admin/organizer browsing the site
+        # (or the shared webhook session) receives the voter's confirmation instead
+        # of / as well as the voter.
+        voter_email, voter_phone = self._confirmation_contacts(session, payment_ref)
+
+        if voter_email and not voter_email.endswith(('@phone.evoting.local', '@ussd.evoting.local', '@celervote.com')):
             from apps.notifications.tasks import send_vote_confirmation_task
             send_vote_confirmation_task.delay(
                 voter_email,
@@ -259,8 +265,9 @@ class VoteCaster:
                 candidate_names,
             )
 
-        voter_phone = getattr(self.voter, 'phone', None) or session.voter_phone
-        if voter_phone:
+        # USSD votes already get their own SMS from the USSD callback — skip here
+        # so the voter is not texted twice.
+        if voter_phone and not (payment_ref or '').startswith('USSD-'):
             from apps.notifications.tasks import send_vote_confirmation_sms_task
             send_vote_confirmation_sms_task.delay(
                 voter_phone,
@@ -421,6 +428,20 @@ class VoteCaster:
             'vote_ids': [str(v.id) for _, _, v in all_votes],
             'message':  f'{len(all_votes)} votes recorded successfully!'
         }
+
+    def _confirmation_contacts(self, session, payment_ref=''):
+        """Return (email, phone) to send the vote confirmation to — voter only."""
+        if payment_ref:
+            from apps.payments.models import Payment as PaymentModel
+            pay = PaymentModel.objects.filter(reference=payment_ref).only('email', 'phone').first()
+            if pay:
+                return (pay.email or None), (pay.phone or None)
+            return None, None  # paid ref with no payment record: don't guess a recipient
+
+        # Free / organisational events: the authenticated voter is the recipient.
+        email = getattr(self.voter, 'email', None) or session.voter_email
+        phone = getattr(self.voter, 'phone', None) or session.voter_phone
+        return email, phone
 
     def _get_or_create_session(self) -> VoteSession:
         fingerprint = get_device_fingerprint(self.request) if self.request else self.ip
