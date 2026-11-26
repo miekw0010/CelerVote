@@ -94,6 +94,17 @@ def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_ph
     }
 
 
+def _order_tickets(order, reference):
+    """All paid tickets belonging to one order (order ticket + extras)."""
+    all_order_tickets = list(Ticket.objects.filter(
+        buyer_email=order.buyer_email,
+        tier=order.tier,
+        status='paid',
+        paystack_ref__startswith=reference,
+    ).order_by('created_at'))
+    return all_order_tickets or [order]
+
+
 def verify_ticket_payment(reference, webhook_payload=None):
     """
     Confirm a ticket payment with Nalo and create one individual ticket per quantity purchased.
@@ -129,19 +140,20 @@ def verify_ticket_payment(reference, webhook_payload=None):
             return None, "Payment not confirmed yet."
 
     if order.status == 'paid':
-        # Return all tickets belonging to this order (order ticket + any extras)
-        all_order_tickets = list(Ticket.objects.filter(
-            buyer_email=order.buyer_email,
-            tier=order.tier,
-            status='paid',
-            paystack_ref__startswith=reference,
-        ).order_by('created_at'))
-        return all_order_tickets or [order], "already_paid"
+        return _order_tickets(order, reference), "already_paid"
 
-    quantity = order.quantity  # save before we overwrite it
-    paid_at  = timezone.now()
+    paid_at = timezone.now()
 
     with transaction.atomic():
+        # The Nalo webhook and the browser's polling both land here at nearly the
+        # same moment. Lock the order row and re-check its status so only ONE of
+        # them fulfils it — otherwise tickets and SMS/emails get sent twice.
+        order = Ticket.objects.select_for_update().get(pk=order.pk)
+        if order.status == 'paid':
+            return _order_tickets(order, reference), "already_paid"
+
+        quantity = order.quantity  # save before we overwrite it
+
         # Convert the order ticket into individual ticket #1 (qty 1, not qty N)
         order.status       = 'paid'
         order.paid_at      = paid_at
