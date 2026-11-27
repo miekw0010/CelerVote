@@ -7,6 +7,11 @@ from django.conf import settings
 from cloudinary_storage.storage import MediaCloudinaryStorage
 
 
+# Candidate.code column is max_length=6 and the USSD quick-vote prompt asks for
+# a 6-character code. Keep generation in sync with both.
+CANDIDATE_CODE_LENGTH = 6
+
+
 def generate_voting_code():
     chars = string.ascii_uppercase + string.digits
     chars = chars.replace('0','').replace('O','').replace('1','').replace('I','').replace('L','')
@@ -17,7 +22,7 @@ def generate_candidate_code():
     chars = (string.ascii_uppercase + string.digits).translate(
         str.maketrans('', '', '01OILZ')
     )
-    return ''.join(random.choices(chars, k=4))
+    return ''.join(random.choices(chars, k=CANDIDATE_CODE_LENGTH))
 
 
 class Event(models.Model):
@@ -205,7 +210,7 @@ class Candidate(models.Model):
     extra_info  = models.JSONField(default=dict, blank=True)
     code        = models.CharField(
                     max_length=6, blank=True, unique=True,
-                    help_text='Auto-generated 4-char unique contestant code e.g. AB3X'
+                    help_text='Auto-generated 6-char unique vote code e.g. AB3X9K'
                   )
     created_at  = models.DateTimeField(auto_now_add=True)
 
@@ -226,7 +231,7 @@ class Candidate(models.Model):
             str.maketrans('', '', '01OILZ')
         )
         for _ in range(50):
-            code = ''.join(random.choices(chars, k=4))
+            code = ''.join(random.choices(chars, k=CANDIDATE_CODE_LENGTH))
             if not Candidate.objects.filter(code=code).exists():
                 return code
         raise ValueError('Could not generate unique candidate code after 50 attempts')

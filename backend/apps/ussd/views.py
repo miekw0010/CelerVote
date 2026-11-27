@@ -212,6 +212,46 @@ def _trigger_momo_payment(msisdn, amount, reference, description, account_name, 
         return False
 
 
+def _clean_phone(phone):
+    return str(phone or '').strip().replace(' ', '').replace('+', '')
+
+
+def _get_ussd_user(phone, name=None):
+    """
+    Find or create the User behind a USSD phone number.
+
+    User.phone is NOT unique, so get_or_create(phone=...) raises
+    MultipleObjectsReturned as soon as two accounts share a number (e.g. a web
+    account plus a USSD one). That used to surface as a 500 to Nalo. We take the
+    oldest match instead, and also match the 0XXXXXXXXX / 233XXXXXXXXX variants.
+    """
+    from django.db import IntegrityError
+    from apps.accounts.models import User
+
+    clean = _clean_phone(phone)
+    variants = {clean}
+    if clean.startswith('233') and len(clean) > 3:
+        variants.add('0' + clean[3:])
+    elif clean.startswith('0') and len(clean) > 1:
+        variants.add('233' + clean[1:])
+
+    user = User.objects.filter(phone__in=variants).order_by('created_at').first()
+    if user:
+        return user
+
+    try:
+        return User.objects.create(
+            phone=clean,
+            email=f'{clean}@ussd.evoting.local',
+            name=name or clean,
+            is_verified=True,
+        )
+    except IntegrityError:
+        # Email is unique: a concurrent request (or an earlier USSD user whose
+        # phone was edited) already owns it.
+        return User.objects.get(email=f'{clean}@ussd.evoting.local')
+
+
 def _send_sms_confirmation(msisdn, cand_name, qty, reference):
     """Send SMS to voter after successful MoMo payment and vote cast."""
     if not msisdn:
@@ -250,14 +290,30 @@ class USSDView(View):
     def post(self, request):
         try:
             body = json.loads(request.body)
+            if not isinstance(body, dict):
+                raise ValueError('body is not an object')
         except Exception:
             body = request.POST.dict()
 
         uid        = body.get('USERID', '')
         msisdn     = body.get('MSISDN', '')
-        userdata   = body.get('USERDATA', '').strip()
-        session_id = body.get('SESSIONID', '')
-        network    = body.get('NETWORK', 'MTN')
+        session_id = str(body.get('SESSIONID', ''))
+
+        # Never let an unhandled exception become an HTTP 500: Nalo shows the
+        # subscriber a generic failure and the real error is only in the logs.
+        try:
+            return self._handle(body, uid, msisdn, session_id)
+        except Exception:
+            logger.exception(f'USSD unhandled error | sid={session_id} | msisdn={msisdn}')
+            try:
+                cs(session_id)
+            except Exception:
+                pass
+            return end(uid, msisdn, "Service temporarily unavailable.\nPlease try again shortly.")
+
+    def _handle(self, body, uid, msisdn, session_id):
+        userdata   = str(body.get('USERDATA') or '').strip()
+        network    = body.get('NETWORK') or 'MTN'
 
         logger.info(f'NALO | sid={session_id} | msisdn={msisdn} | data={userdata!r} | net={network}')
 
@@ -303,9 +359,11 @@ class USSDView(View):
         return end(uid, msisdn, "Session expired. Dial again.")
 
     def _handle_quick_code(self, uid, msisdn, session_id, state, userdata, network):
-        code = userdata.upper().strip()
-        if len(code) != 6:
-            return end(uid, msisdn, "Invalid code length.\nCodes are 6 characters.\nDial again.")
+        code = userdata.upper().strip().lstrip('#')
+        # Codes are 6 chars, but candidates created before the generator was
+        # fixed have 4-char codes, so accept 4-6 and let the lookup decide.
+        if not code.isalnum() or not (4 <= len(code) <= 6):
+            return end(uid, msisdn, "Invalid code.\nCodes are 4-6 letters/numbers.\nDial again.")
 
         from apps.events.models import Candidate
         try:
@@ -537,18 +595,10 @@ class USSDView(View):
         ref   = f'USSD-{uuid.uuid4().hex[:12].upper()}'
         cand_name = state.get('cand_name', 'Voter')
 
-        from apps.accounts.models import User
-        clean = phone.strip().replace(' ', '').replace('+', '')
-        user, _ = User.objects.get_or_create(
-            phone=clean,
-            defaults={
-                'email': f'{clean}@ussd.evoting.local',
-                'name': cand_name,
-                'is_verified': True,
-            }
-        )
-        
-        account_name = user.name or cand_name or 'CelerVote User'
+        clean = _clean_phone(phone)
+        user = _get_ussd_user(phone)
+
+        account_name = user.name or 'CelerVote User'
 
         pending = {
             'reference':  ref,
@@ -561,10 +611,11 @@ class USSDView(View):
             'total':      total,
             'network':    network,
         }
-        cache.set(f'ussd_payment:{ref}', pending, timeout=PAYMENT_TTL)
-
+        # The Payment row MUST exist before we charge anyone: cast_vote() for a
+        # paid event refuses to run without it, so a charge with no row = money
+        # taken and no vote. If we can't record it, don't send the MoMo prompt.
         try:
-            from apps.events.models import Event, Category, Candidate
+            from apps.events.models import Event
             from apps.payments.models import Payment
 
             event = Event.objects.get(id=state['event_id'])
@@ -580,8 +631,12 @@ class USSDView(View):
                 category_id=state.get('cat_id'),
                 candidate_id=state.get('cand_id'),
             )
-        except Exception as e:
-            logger.warning(f'USSD payment DB record failed: {e}')
+        except Exception:
+            logger.exception('USSD payment DB record failed; not charging')
+            cs(session_id)
+            return end(uid, msisdn, "Could not start payment.\nPlease try again later\nor vote via: celervote.com")
+
+        cache.set(f'ussd_payment:{ref}', pending, timeout=PAYMENT_TTL)
 
         ok = _trigger_momo_payment(
             msisdn=phone,
@@ -620,16 +675,7 @@ class USSDView(View):
             cs(session_id)
             return end(uid, msisdn, "Error processing vote.\nPlease try again.")
 
-        from apps.accounts.models import User
-        clean = phone.strip().replace(' ', '').replace('+', '')
-        user, _ = User.objects.get_or_create(
-            phone=clean,
-            defaults={
-                'email':       f'{clean}@ussd.evoting.local',
-                'name':        clean,
-                'is_verified': True,
-            }
-        )
+        user = _get_ussd_user(phone)
 
         from apps.voting.services import VoteCaster
         try:
@@ -669,18 +715,27 @@ class NaloPaymentCallbackView(View):
         reference = body.get('reference') or body.get('ref') or body.get('externalRef') or body.get('order_id', '')
         status = str(body.get('status', '')).lower()
 
-        if status in ('success', 'successful', 'completed', 'true', '1', 'approved'):
-            paid = True
-        else:
-            paid = False
+        # Nalo sends COMPLETED / PENDING / FAILED (see NaloCheckoutWebhookView).
+        # PENDING is an interim notification, NOT a failure: previously anything
+        # that wasn't a success word was written to the DB as a permanent FAILED.
+        success_states = {'success', 'successful', 'completed', 'paid', 'approved', 'true', '1'}
+        failed_states  = {'failed', 'failure', 'cancelled', 'canceled', 'declined',
+                          'rejected', 'expired', 'error', 'false', '0'}
 
-        if not paid:
-            logger.warning(f'Nalo callback: payment not successful for ref={reference}, status={status}')
-            try:
-                from apps.payments.models import Payment
-                Payment.objects.filter(reference=reference).update(status=Payment.Status.FAILED)
-            except Exception:
-                pass
+        if status not in success_states:
+            if status in failed_states:
+                logger.warning(f'Nalo callback: payment failed for ref={reference}, status={status}')
+                try:
+                    from apps.payments.models import Payment
+                    # Only a still-pending payment may be marked failed; never
+                    # downgrade a payment that already succeeded.
+                    Payment.objects.filter(
+                        reference=reference, status=Payment.Status.PENDING
+                    ).update(status=Payment.Status.FAILED, paystack_data=body)
+                except Exception:
+                    logger.exception('Nalo callback: could not mark payment failed')
+            else:
+                logger.info(f'Nalo callback: interim status={status!r} for ref={reference}; no action')
             return JsonResponse({'status': 'noted'})
 
         pending = cache.get(f'ussd_payment:{reference}')
@@ -733,23 +788,12 @@ class NaloPaymentCallbackView(View):
 
         try:
             from apps.events.models import Event
-            from apps.accounts.models import User
             from apps.voting.services import VoteCaster
 
             event = Event.objects.get(id=pending['event_id'])
             msisdn = pending.get('msisdn', '')
-            clean = msisdn.strip().replace(' ', '').replace('+', '')
 
-            user = None
-            if clean:
-                user, _ = User.objects.get_or_create(
-                    phone=clean,
-                    defaults={
-                        'email': f'{clean}@ussd.evoting.local',
-                        'name': clean,
-                        'is_verified': True,
-                    }
-                )
+            user = _get_ussd_user(msisdn) if _clean_phone(msisdn) else None
 
             caster = VoteCaster(event=event, voter=user, request=None, ip='127.0.0.1')
             result = caster.cast_vote(
@@ -821,21 +865,14 @@ class CheckPaymentStatusView(View):
         if Vote.objects.filter(payment_ref=reference).exists():
             return JsonResponse({'message': 'Vote already cast'})
         
-        # Update payment status
-        payment.status = Payment.Status.SUCCESS
-        payment.save()
-        
-        # Cast the vote
-        clean = payment.phone.replace('+', '').replace(' ', '')
-        user, _ = User.objects.get_or_create(
-            phone=clean,
-            defaults={
-                'email': f'{clean}@ussd.evoting.local',
-                'name': clean,
-                'is_verified': True,
-            }
-        )
-        
+        # This endpoint is unauthenticated, so it must never be able to *confirm*
+        # a payment. It only recovers votes for payments the Nalo callback has
+        # already marked SUCCESS (e.g. when vote casting failed after the callback).
+        if payment.status != Payment.Status.SUCCESS:
+            return JsonResponse({'error': 'Payment not confirmed'}, status=409)
+
+        user = _get_ussd_user(payment.phone)
+
         event = payment.event
         caster = VoteCaster(event=event, voter=user, request=None, ip='127.0.0.1')
         result = caster.cast_vote(

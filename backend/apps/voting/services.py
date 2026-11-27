@@ -646,6 +646,10 @@ class FraudDetector:
         # (family members, shared devices). Skip this check for org elections.
         if self.event.voting_mode == 'organizational':
             return
+        # USSD and payment-webhook votes are cast server-side with ip='127.0.0.1',
+        # so every such voter "shares" one IP. That is not a duplicate-IP signal.
+        if self.ip in ('127.0.0.1', '::1'):
+            return
         count = VoteSession.objects.filter(event=self.event, ip_address=self.ip).count()
         if count > self.DUPLICATE_IP_LIMIT:
             self.flags.append({
