@@ -97,6 +97,50 @@ def _get_nalo_token():
         return None
 
 
+def _get_ussd_user(phone, name):
+    """One account per phone number — tolerant of duplicates and creation races."""
+    from apps.accounts.models import User
+    from django.db import IntegrityError
+    user = User.objects.filter(phone=phone).order_by('date_joined').first() \
+        if hasattr(User, 'date_joined') else User.objects.filter(phone=phone).first()
+    if user:
+        return user
+    try:
+        return User.objects.create(
+            phone=phone, email=f'{phone}@ussd.evoting.local',
+            name=name or phone, is_verified=True,
+        )
+    except IntegrityError:
+        return User.objects.filter(phone=phone).first() or User.objects.filter(email=f'{phone}@ussd.evoting.local').first()
+
+
+def _callback_sig(reference):
+    """Signature we embed in the callback URL we hand to Nalo (only we can produce it)."""
+    return hmac.new(settings.SECRET_KEY.encode(), f'ussd-cb:{reference}'.encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def _is_staff_request(request):
+    try:
+        from rest_framework_simplejwt.authentication import JWTAuthentication
+        res = JWTAuthentication().authenticate(request)
+        return bool(res and (res[0].is_staff or getattr(res[0], 'role', '') in ('admin', 'superadmin')))
+    except Exception:
+        return False
+
+
+def _guess_network(msisdn):
+    """Nalo's USSD requests carry no network, so infer it from the Ghana number prefix."""
+    n = str(msisdn or '').replace('+', '').replace(' ', '')
+    if n.startswith('233'):
+        n = '0' + n[3:]
+    prefix = n[:3]
+    if prefix in ('020', '050'):
+        return 'TELECEL'
+    if prefix in ('026', '056', '027', '057'):
+        return 'AT'
+    return 'MTN'  # 024 / 025 / 053 / 054 / 055 / 059 (and default)
+
+
 def _generate_trans_hash(merchant_id, account_number, amount, reference):
     """
     Generate HMAC SHA256 hash for NALOPAY verification.
@@ -154,6 +198,8 @@ def _trigger_momo_payment(msisdn, amount, reference, description, account_name, 
             'AIRTELTIGO': 'AT',
             'TIGO': 'AT',
             'AIRTEL': 'AT',
+            'TELECEL': 'TELECEL',
+            'AT': 'AT',
         }
         
         network_value = network_map.get(network.upper(), 'MTN')
@@ -170,7 +216,7 @@ def _trigger_momo_payment(msisdn, amount, reference, description, account_name, 
             'network': network_value,
             'amount': amount_decimal,
             'reference': reference,
-            'callback': getattr(settings, 'BACKEND_URL', 'https://celervote.up.railway.app').rstrip('/') + '/api/v1/ussd/payment-callback/',
+            'callback': getattr(settings, 'BACKEND_URL', 'https://celervote.up.railway.app').rstrip('/') + '/api/v1/ussd/payment-callback/?s=' + _callback_sig(reference),
             'description': description,
             'extra_data': {
                 'source': 'ussd',
@@ -248,22 +294,39 @@ def _send_sms_confirmation(msisdn, cand_name, qty, reference):
 class USSDView(View):
 
     def post(self, request):
+        resp = self._dispatch(request)
+        # Nalo's sample responses echo USERDATA back — do the same for strict gateways.
+        try:
+            body = json.loads(request.body)
+            payload = json.loads(resp.content)
+            payload.setdefault('USERDATA', str(body.get('USERDATA') or ''))
+            return JsonResponse(payload)
+        except Exception:
+            return resp
+
+    def _dispatch(self, request):
         try:
             body = json.loads(request.body)
         except Exception:
             body = request.POST.dict()
 
         uid        = body.get('USERID', '')
-        msisdn     = body.get('MSISDN', '')
-        userdata   = body.get('USERDATA', '').strip()
-        session_id = body.get('SESSIONID', '')
-        network    = body.get('NETWORK', 'MTN')
+        msisdn     = str(body.get('MSISDN') or '')
+        userdata   = str(body.get('USERDATA') or '').strip()
+        msgtype    = body.get('MSGTYPE')
+        # Nalo docs: the MSISDN is the only unique parameter — key the session on it
+        # (their requests carry no SESSIONID). Dedicated fallback keeps old callers working.
+        session_id = msisdn or body.get('SESSIONID', '')
+        network    = body.get('NETWORK') or _guess_network(msisdn)
+        # MSGTYPE true = a brand-new dial (its USERDATA is the dial string, e.g. "9",
+        # NOT a menu answer); false = a reply inside the running session.
+        is_initial = msgtype is True or str(msgtype).lower() == 'true'
 
-        logger.info(f'NALO | sid={session_id} | msisdn={msisdn} | data={userdata!r} | net={network}')
+        logger.info(f'NALO | sid={session_id} | msisdn={msisdn} | data={userdata!r} | type={msgtype} | net={network}')
 
         state = gs(session_id)
 
-        if not userdata or not state:
+        if is_initial or not userdata or not state:
             cs(session_id)
             ss(session_id, {'level': 'home', 'network': network})
             return cont(uid, msisdn,
@@ -517,10 +580,12 @@ class USSDView(View):
         })
         ss(session_id, state)
 
+        from apps.payments.models import total_with_fee
+        charge = total_with_fee(total)
         return cont(uid, msisdn,
             f"Candidate: {cand_name}\n"
             f"Votes: {qty}\n"
-            f"Total: GHS {total:.2f}\n\n"
+            f"Total: GHS {float(charge):.2f}\n(incl. service fee)\n\n"
             f"Payment will be charged\nto your MoMo wallet.\n\n"
             f"1. Confirm & Pay\n"
             f"2. Cancel"
@@ -540,16 +605,17 @@ class USSDView(View):
         ref   = f'USSD-{uuid.uuid4().hex[:12].upper()}'
         cand_name = state.get('cand_name', 'Voter')
 
-        from apps.accounts.models import User
+        try:
+            from apps.events.models import Event as _Ev
+            if not _Ev.objects.get(id=state.get('event_id')).is_open:
+                cs(session_id)
+                return end(uid, msisdn, "Voting is not currently\nopen for this event.")
+        except Exception:
+            cs(session_id)
+            return end(uid, msisdn, "Event unavailable.\nPlease try again.")
+
         clean = phone.strip().replace(' ', '').replace('+', '')
-        user, _ = User.objects.get_or_create(
-            phone=clean,
-            defaults={
-                'email': f'{clean}@ussd.evoting.local',
-                'name': cand_name,
-                'is_verified': True,
-            }
-        )
+        user = _get_ussd_user(clean, cand_name)
         
         account_name = user.name or cand_name or 'CelerVote User'
 
@@ -600,9 +666,9 @@ class USSDView(View):
         if ok:
             return end(uid, msisdn,
                 f"Payment request sent!\n"
-                f"Amount: GHS {total:.2f}\n\n"
+                f"Amount: GHS {float(charge_total):.2f}\n\n"
                 f"Approve the MoMo prompt\non your phone to cast\nyour {qty} vote(s).\n\n"
-                f"Ref: {ref[-8:]}"
+                f"Ref: {ref[-5:]}"
             )
         else:
             cache.delete(f'ussd_payment:{ref}')
@@ -625,14 +691,7 @@ class USSDView(View):
 
         from apps.accounts.models import User
         clean = phone.strip().replace(' ', '').replace('+', '')
-        user, _ = User.objects.get_or_create(
-            phone=clean,
-            defaults={
-                'email':       f'{clean}@ussd.evoting.local',
-                'name':        clean,
-                'is_verified': True,
-            }
-        )
+        user = _get_ussd_user(clean, clean)
 
         from apps.voting.services import VoteCaster
         try:
@@ -672,6 +731,19 @@ class NaloPaymentCallbackView(View):
         reference = body.get('reference') or body.get('ref') or body.get('externalRef') or body.get('order_id', '')
         status = str(body.get('status', '')).lower()
 
+        # Only USSD collections belong here. Without this, a forged POST carrying a
+        # web-payment reference would mark THAT payment paid/failed.
+        if not str(reference).startswith('USSD-'):
+            logger.warning(f'Nalo USSD callback ignored — not a USSD reference: {reference!r}')
+            return JsonResponse({'status': 'ignored'})
+
+        sig_ok = hmac.compare_digest(request.GET.get('s', ''), _callback_sig(reference))
+        if not sig_ok:
+            if getattr(settings, 'NALO_USSD_CALLBACK_STRICT', False):
+                logger.warning(f'Nalo USSD callback REJECTED (bad/missing signature) ref={reference}')
+                return JsonResponse({'status': 'forbidden'}, status=403)
+            logger.warning(f'Nalo USSD callback has no valid signature (query string kept by Nalo?) ref={reference}')
+
         if status in ('success', 'successful', 'completed', 'true', '1', 'approved'):
             paid = True
         else:
@@ -681,7 +753,7 @@ class NaloPaymentCallbackView(View):
             logger.warning(f'Nalo callback: payment not successful for ref={reference}, status={status}')
             try:
                 from apps.payments.models import Payment
-                Payment.objects.filter(reference=reference).update(status=Payment.Status.FAILED)
+                Payment.objects.filter(reference=reference, status=Payment.Status.PENDING).update(status=Payment.Status.FAILED)
             except Exception:
                 pass
             return JsonResponse({'status': 'noted'})
@@ -745,14 +817,7 @@ class NaloPaymentCallbackView(View):
 
             user = None
             if clean:
-                user, _ = User.objects.get_or_create(
-                    phone=clean,
-                    defaults={
-                        'email': f'{clean}@ussd.evoting.local',
-                        'name': clean,
-                        'is_verified': True,
-                    }
-                )
+                user = _get_ussd_user(clean, clean)
 
             caster = VoteCaster(event=event, voter=user, request=None, ip='127.0.0.1')
             result = caster.cast_vote(
@@ -765,8 +830,7 @@ class NaloPaymentCallbackView(View):
             if result.get('success'):
                 logger.info(f'Nalo callback: vote cast successfully for ref={reference}')
                 cache.delete(f'ussd_payment:{reference}')
-                cand_name = pending.get('cand_name', 'your candidate')
-                _send_sms_confirmation(msisdn, cand_name, pending.get('quantity', 1), reference)
+                # Voter SMS is sent once by VoteCaster.cast_vote (Arkesel) — no second text here.
             else:
                 logger.error(f'Nalo callback: vote cast failed for ref={reference}: {result.get("error")}')
 
@@ -809,7 +873,9 @@ class CheckPaymentStatusView(View):
             return JsonResponse({'error': 'Payment not found'}, status=404)
     
     def post(self, request, reference):
-        """Manually cast vote for a payment"""
+        """Manually cast vote for a payment — STAFF ONLY (it marks the payment paid)."""
+        if not _is_staff_request(request):
+            return JsonResponse({'error': 'Staff authentication required.'}, status=403)
         from apps.payments.models import Payment
         from apps.voting.models import Vote
         from apps.events.models import Event
@@ -830,14 +896,7 @@ class CheckPaymentStatusView(View):
         
         # Cast the vote
         clean = payment.phone.replace('+', '').replace(' ', '')
-        user, _ = User.objects.get_or_create(
-            phone=clean,
-            defaults={
-                'email': f'{clean}@ussd.evoting.local',
-                'name': clean,
-                'is_verified': True,
-            }
-        )
+        user = _get_ussd_user(clean, clean)
         
         event = payment.event
         caster = VoteCaster(event=event, voter=user, request=None, ip='127.0.0.1')
@@ -850,8 +909,6 @@ class CheckPaymentStatusView(View):
         
         if result.get('success'):
             # Send SMS confirmation
-            cand_name = payment.candidate_name if hasattr(payment, 'candidate_name') else 'your candidate'
-            _send_sms_confirmation(payment.phone, cand_name, payment.votes_bought or 1, reference)
             return JsonResponse({'message': 'Vote cast successfully'})
         else:
             return JsonResponse({'error': result.get('error')}, status=400)

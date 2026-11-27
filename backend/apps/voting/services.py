@@ -173,6 +173,26 @@ class VoteCaster:
                     logging.getLogger(__name__).error(f'Paystack verify error: {e}')
                     return {'success': False, 'error': 'Could not verify payment. Please try again.'}
 
+        # ── Bind the vote to what was ACTUALLY paid for ──────────────────────
+        # category / candidate / quantity arrive from the client (or a callback), so
+        # never trust them for paid events: a voter who paid for 1 vote must not be
+        # able to submit quantity=300, or spend the payment on another candidate.
+        if self.event.is_paid and payment_ref:
+            from apps.payments.models import Payment as _Pay
+            _pay = _Pay.objects.filter(reference=payment_ref).first()
+            if _pay is None:
+                return {'success': False, 'error': 'Payment record not found.'}
+            if _pay.event_id != self.event.id:
+                return {'success': False, 'error': 'This payment belongs to a different event.'}
+            if _pay.category_id and str(_pay.category_id) != str(category.id):
+                return {'success': False, 'error': 'This payment was made for a different category.'}
+            if _pay.candidate_id and [str(c) for c in candidate_ids] != [str(_pay.candidate_id)]:
+                return {'success': False, 'error': 'This payment was made for a different candidate.'}
+            quantity = max(int(_pay.votes_bought or 1), 1)
+        else:
+            # Free events: one vote per call, whatever the client sends.
+            quantity = 1
+
         session     = self._get_or_create_session()
 
         # Feature 7 — block auto-suspended sessions
@@ -265,9 +285,7 @@ class VoteCaster:
                 candidate_names,
             )
 
-        # USSD votes already get their own SMS from the USSD callback — skip here
-        # so the voter is not texted twice.
-        if voter_phone and not (payment_ref or '').startswith('USSD-'):
+        if voter_phone:
             from apps.notifications.tasks import send_vote_confirmation_sms_task
             send_vote_confirmation_sms_task.delay(
                 voter_phone,
