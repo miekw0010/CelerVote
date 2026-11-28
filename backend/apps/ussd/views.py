@@ -292,6 +292,14 @@ class USSDView(View):
         return JsonResponse({'status': 'ok', 'service': 'ussd', 'method': 'POST required for sessions'})
 
     def post(self, request):
+        # ── DEBUG: log the raw payload exactly as Nalo/MTN sent it ──
+        # This tells us whether the "Invalid/Unknown Account" error happens
+        # before the request reaches us (no log line) or after we respond.
+        try:
+            logger.info(f'RAW NALO BODY: {request.body!r}')
+        except Exception:
+            logger.info('RAW NALO BODY: <could not read body>')
+
         try:
             body = json.loads(request.body)
             if not isinstance(body, dict):
