@@ -64,18 +64,19 @@ class USSDTests(TestCase):
         self.paid_cand = Candidate.objects.create(category=self.paid_cat, name='Bob')
 
     # helpers ---------------------------------------------------------------
-    def dial(self, sid, data, phone='233241234567'):
-        resp = self.client.post('/ussd/', data=json.dumps({
-            'USERID': 'u', 'MSISDN': phone, 'USERDATA': data,
-            'MSGTYPE': True, 'SESSIONID': sid, 'NETWORK': 'MTN',
-        }), content_type='application/json')
+    def dial(self, sid, data, phone='233241234567', initial=False, with_sid=False):
+        """Shaped like Nalo's documented request: no SESSIONID, MSGTYPE true on a new dial."""
+        payload = {'USERID': 'u', 'MSISDN': phone, 'USERDATA': data, 'MSGTYPE': initial, 'NETWORK': 'MTN'}
+        if with_sid:
+            payload['SESSIONID'] = sid
+        resp = self.client.post('/ussd/', data=json.dumps(payload), content_type='application/json')
         self.assertEqual(resp.status_code, 200, resp.content)
         return resp.json()
 
     def run_steps(self, sid, steps, phone='233241234567'):
         last = None
-        for s in steps:
-            last = self.dial(sid, s, phone)
+        for i, s in enumerate(steps):
+            last = self.dial(sid, s, phone, initial=(i == 0))
         return last
 
     def callback(self, body):
@@ -88,6 +89,30 @@ class USSDTests(TestCase):
         return Payment.objects.get()
 
     # tests -----------------------------------------------------------------
+    def test_works_without_sessionid_and_users_do_not_share_state(self):
+        a = '233200000001'; b = '233200000002'
+        self.dial('', '920', a, initial=True)
+        self.dial('', '2', a)
+        # b dials while a is mid-session: must get the welcome menu, not a's state
+        out = self.dial('', '920', b, initial=True)
+        self.assertIn('Welcome', out['MSG'])
+        out = self.dial('', self.free_cand.code, a)
+        self.assertIn('Confirm your vote', out['MSG'])
+
+    def test_redial_mid_session_starts_fresh(self):
+        self.dial('', '920', initial=True)
+        out = self.dial('', '920', initial=True)   # dial string as USERDATA, session still cached
+        self.assertIn('Welcome', out['MSG'])
+
+    def test_string_msgtype_and_userdata_echo(self):
+        resp = self.client.post('/ussd/', data=json.dumps(
+            {'USERID': 'u', 'MSISDN': '233200000009', 'USERDATA': '920', 'MSGTYPE': 'true'}),
+            content_type='application/json')
+        data = resp.json()
+        self.assertIn('Welcome', data['MSG'])
+        self.assertEqual(data['USERDATA'], '920')
+        self.assertIs(data['MSGTYPE'], True)
+
     def test_new_candidate_code_is_six_chars(self):
         self.assertEqual(len(self.free_cand.code), 6)
 

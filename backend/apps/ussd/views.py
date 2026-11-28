@@ -301,12 +301,19 @@ class USSDView(View):
 
         uid        = body.get('USERID', '')
         msisdn     = body.get('MSISDN', '')
-        session_id = str(body.get('SESSIONID', ''))
+        # Nalo's documented request is only USERID/MSISDN/USERDATA/MSGTYPE and says
+        # "the only unique parameter is the msisdn", so there may be no SESSIONID.
+        # Without this fallback every subscriber shared one session key ('').
+        session_id = str(body.get('SESSIONID') or msisdn or '')
 
         # Never let an unhandled exception become an HTTP 500: Nalo shows the
         # subscriber a generic failure and the real error is only in the logs.
         try:
-            return self._handle(body, uid, msisdn, session_id)
+            resp = self._handle(body, uid, msisdn, session_id)
+            # Nalo's sample response echoes USERDATA back; include it.
+            data = json.loads(resp.content)
+            data['USERDATA'] = str(body.get('USERDATA') or '')
+            return JsonResponse(data)
         except Exception:
             logger.exception(f'USSD unhandled error | sid={session_id} | msisdn={msisdn}')
             try:
@@ -323,7 +330,14 @@ class USSDView(View):
 
         state = gs(session_id)
 
-        if not userdata or not state:
+        # MSGTYPE true = a brand-new dial (USERDATA is then the dial string, e.g.
+        # "920"), false = a reply inside a session. Trusting it means a redial
+        # within the 5-min state TTL starts fresh instead of reading the dial
+        # string as a menu choice ("Invalid choice").
+        raw_type = body.get('MSGTYPE')
+        is_initial = str(raw_type).strip().lower() in ('true', '1') if raw_type is not None else False
+
+        if is_initial or not userdata or not state:
             cs(session_id)
             ss(session_id, {'level': 'home', 'network': network})
             return cont(uid, msisdn,
