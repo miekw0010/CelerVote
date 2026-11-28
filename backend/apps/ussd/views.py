@@ -287,6 +287,10 @@ def _send_sms_confirmation(msisdn, cand_name, qty, reference):
 @method_decorator(csrf_exempt, name='dispatch')
 class USSDView(View):
 
+    def get(self, request):
+        # Health check for browsers / uptime monitors. Nalo itself POSTs.
+        return JsonResponse({'status': 'ok', 'service': 'ussd', 'method': 'POST required for sessions'})
+
     def post(self, request):
         try:
             body = json.loads(request.body)
