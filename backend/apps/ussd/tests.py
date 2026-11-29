@@ -97,7 +97,7 @@ class USSDTests(TestCase):
         out = self.dial('', '920', b, initial=True)
         self.assertIn('Welcome', out['MSG'])
         out = self.dial('', self.free_cand.code, a)
-        self.assertIn('Confirm your vote', out['MSG'])
+        self.assertIn('Confirm vote', out['MSG'])
 
     def test_redial_mid_session_starts_fresh(self):
         self.dial('', '920', initial=True)
@@ -112,6 +112,55 @@ class USSDTests(TestCase):
         self.assertIn('Welcome', data['MSG'])
         self.assertEqual(data['USERDATA'], '920')
         self.assertIs(data['MSGTYPE'], True)
+
+    def _assert_msgs_fit(self, steps, phone):
+        for i, step in enumerate(steps):
+            out = self.dial('', step, phone, initial=(i == 0))
+            msg = out['MSG']
+            self.assertLessEqual(len(msg), 120, msg)
+            self.assertTrue(msg.isascii(), f'non-GSM char in {msg!r}')
+
+    def test_every_menu_fits_nalo_120_char_limit(self):
+        long = 'Kwame Asante-Mensah the Third of Accra'
+        for ev in (self.free, self.paid):
+            ev.title = 'Miss Ghana Campus Awards Grand Finale 2026'
+            ev.save()
+        for i in range(4):
+            Event.objects.create(slug=f'x{i}', title=f'Very Long Event Title Number {i}',
+                                 organizer=self.free.organizer, status='active', is_paid=bool(i % 2))
+        for c in (self.free_cand, self.paid_cand):
+            Candidate.objects.filter(id=c.id).update(name=long)
+        self.free_cat.name = self.paid_cat.name = 'Most Outstanding Performer of the Year'
+        self.free_cat.save(); self.paid_cat.save()
+        # browse screens, entered at the category level so the path is deterministic
+        cache.set('nalo:233200000010', {'level': 'categories', 'is_paid': False, 'event_id': str(self.free.id),
+                                        'cmap': {'1': str(self.free_cat.id)}, 'network': 'MTN'}, 300)
+        self._assert_msgs_fit(['1', '1', '1'], '233200000010')
+        out = self.dial('', '920', '233200000013', initial=True)
+        out = self.dial('', '1', '233200000013')           # events list (5 long titles)
+        self.assertLessEqual(len(out['MSG']), 120, out['MSG'])
+        # quick vote, paid: code -> qty -> confirm -> payment sent
+        self._assert_msgs_fit(['920', '2', self.paid_cand.code, '250', '1'], '233200000011')
+        # quick vote, free
+        self._assert_msgs_fit(['920', '2', self.free_cand.code, '1'], '233200000012')
+
+    def test_candidate_paging_reaches_every_candidate(self):
+        for i in range(8):
+            Candidate.objects.create(category=self.free_cat, name=f'Cand {i}')   # 9 total
+        seen = set()
+        state = {'level': 'categories', 'cmap': {'1': str(self.free_cat.id)}, 'network': 'MTN'}
+        cache.set('nalo:233200000021', state, 300)
+        out = self.dial('', '1', '233200000021')
+        pages = 0
+        while True:
+            pages += 1
+            seen.update(l.split('. ', 1)[1] for l in out['MSG'].splitlines() if l[:1].isdigit() and l[:2] != '0.')
+            self.assertLessEqual(len(out['MSG']), 120)
+            if '0. More' not in out['MSG']:
+                break
+            out = self.dial('', '0', '233200000021')
+        self.assertEqual(pages, 2)
+        self.assertEqual(len(seen), 9)
 
     def test_new_candidate_code_is_six_chars(self):
         self.assertEqual(len(self.free_cand.code), 6)
@@ -221,3 +270,217 @@ class USSDTests(TestCase):
             out = self.run_steps('p', ['', '2', self.paid_cand.code, '3', '1'])
         self.assertIn('Could not start payment', out['MSG'])
         self.assertFalse(out['MSGTYPE'])
+
+
+# ── Ticket sales over USSD ───────────────────────────────────────────────────
+from datetime import timedelta           # noqa: E402
+from decimal import Decimal              # noqa: E402
+from django.utils import timezone        # noqa: E402
+from apps.tickets.models import TicketEvent, TicketTier, Ticket   # noqa: E402
+
+
+@override_settings(CACHES=LOCMEM, NALO_CLIENT_ID='Basic x', NALO_CLIENT_SECRET='s',
+                   NALOPAY_MERCHANT_ID='M1', SECURE_SSL_REDIRECT=False,
+                   BACKEND_URL='https://example.test')
+class USSDTicketTests(TestCase):
+    PHONE = '233241234567'
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+        self.calls = []
+
+        def fake_post(url, **kwargs):
+            self.calls.append((url, kwargs.get('json')))
+            return _fake_nalo_post(url, **kwargs)
+
+        self.sms_task = mock.patch('apps.tickets.tasks.send_ticket_order_confirmation_task.apply_async').start()
+        for p in (mock.patch('apps.ussd.views._requests.post', side_effect=fake_post),
+                  mock.patch('apps.tickets.models.Ticket.generate_qr_code')):
+            p.start()
+        self.addCleanup(mock.patch.stopall)
+
+        org = User.objects.create_user('torg@example.com', 'Org')
+        now = timezone.now()
+        self.event = TicketEvent.objects.create(
+            title='Accra Jazz Night 2026', slug='jazz', venue='Labadi', organizer=org,
+            event_date=now + timedelta(days=10), is_active=True, is_published=True)
+        self.regular = TicketTier.objects.create(event=self.event, name='Regular', price=Decimal('50'), quantity=100, order=1)
+        self.vip = TicketTier.objects.create(event=self.event, name='VIP', price=Decimal('150'), quantity=2, order=2)
+
+    # helpers
+    def dial(self, data, initial=False, phone=None):
+        resp = self.client.post('/ussd/', data=json.dumps({
+            'USERID': 'CELEVOTE', 'MSISDN': phone or self.PHONE, 'USERDATA': data,
+            'MSGTYPE': initial, 'NETWORK': 'MTN'}), content_type='application/json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        msg = resp.json()['MSG']
+        self.assertLessEqual(len(msg), 120, msg)
+        self.assertTrue(msg.isascii(), msg)
+        return resp.json()
+
+    def flow(self, steps, phone=None):
+        out = None
+        for i, s in enumerate(steps):
+            out = self.dial(s, initial=(i == 0), phone=phone)
+        return out
+
+    def buy(self, tier_pos='1', qty='3', name='Kofi Mensah', confirm='1'):
+        return self.flow(['920', '3', '1', tier_pos, qty, name, confirm])
+
+    def callback(self, ref, status='COMPLETED', **extra):
+        return self.client.post('/api/v1/ussd/payment-callback/',
+                                data=json.dumps({'reference': ref, 'status': status, **extra}),
+                                content_type='application/json')
+
+    # menu / browsing
+    def test_home_menu_offers_tickets(self):
+        self.assertIn('3. Buy Tickets', self.dial('920', initial=True)['MSG'])
+
+    def test_full_flow_screens_fit_and_show_total_with_fee(self):
+        self.event.title = 'The Extremely Long Named Music Festival of the Year'
+        self.event.save()
+        self.regular.name = 'Early Bird Super Saver'
+        self.regular.save()
+        out = self.flow(['920', '3', '1', '1', '3', 'Kofi Mensah'])
+        # 3 x 50 = 150 + 3% fee (4.50) = 154.50
+        self.assertIn('Total GHS 154.50', out['MSG'])
+        self.assertTrue(out['MSGTYPE'])
+
+    def test_only_upcoming_published_events_with_stock_are_listed(self):
+        org = self.event.organizer
+        now = timezone.now()
+        past = TicketEvent.objects.create(title='Past', slug='past', venue='v', organizer=org,
+                                          event_date=now - timedelta(days=1), is_published=True)
+        draft = TicketEvent.objects.create(title='Draft', slug='draft', venue='v', organizer=org,
+                                           event_date=now + timedelta(days=5), is_published=False)
+        soldout = TicketEvent.objects.create(title='Soldout', slug='so', venue='v', organizer=org,
+                                             event_date=now + timedelta(days=5), is_published=True)
+        TicketTier.objects.create(event=soldout, name='GA', price=10, quantity=0)
+        for e in (past, draft):
+            TicketTier.objects.create(event=e, name='GA', price=10, quantity=5)
+        out = self.flow(['920', '3'])
+        self.assertIn('Accra Jazz', out['MSG'])
+        for hidden in ('Past', 'Draft', 'Soldout'):
+            self.assertNotIn(hidden, out['MSG'])
+
+    def test_no_events_on_sale(self):
+        TicketEvent.objects.all().delete()
+        out = self.flow(['920', '3'])
+        self.assertIn('No tickets', out['MSG'])
+        self.assertFalse(out['MSGTYPE'])
+
+    def test_quantity_validation_and_stock_cap(self):
+        self.flow(['920', '3', '1', '2'])                   # VIP: 2 left
+        self.assertIn('Invalid number', self.dial('5')['MSG'])
+        self.assertIn('Invalid number', self.dial('0')['MSG'])
+        self.assertIn('Invalid number', self.dial('abc')['MSG'])
+        self.assertIn('your name', self.dial('2')['MSG'])
+
+    def test_name_validation(self):
+        self.flow(['920', '3', '1', '1', '1'])
+        self.assertIn('Enter your name', self.dial('x')['MSG'])
+        self.assertIn('Enter your name', self.dial('n' * 60)['MSG'])
+
+    def test_cancel_creates_nothing(self):
+        out = self.buy(confirm='2')
+        self.assertIn('Cancelled', out['MSG'])
+        self.assertEqual(Ticket.objects.count(), 0)
+        self.assertEqual(self.calls, [])
+
+    # payment
+    def test_payment_prompt_amount_reference_and_callback_url(self):
+        out = self.buy(qty='3')
+        self.assertIn('Payment request sent', out['MSG'])
+        self.assertIn('GHS 154.50', out['MSG'])
+        order = Ticket.objects.get()
+        self.assertEqual((order.status, order.quantity, order.buyer_name), ('pending', 3, 'Kofi Mensah'))
+        self.assertEqual(order.notifications_sent, {'source': 'ussd'})
+        self.assertTrue(order.paystack_ref.startswith('TKT-'))
+        payload = [p for u, p in self.calls if 'collection' in u][0]
+        self.assertEqual(payload['amount'], 154.5)
+        self.assertEqual(payload['reference'], order.paystack_ref)
+        self.assertEqual(payload['account_number'], '0241234567')
+        self.assertEqual(payload['callback'], 'https://example.test/api/v1/ussd/payment-callback/')
+
+    def test_callback_issues_one_ticket_per_quantity(self):
+        self.buy(qty='3')
+        ref = Ticket.objects.get().paystack_ref
+        self.assertEqual(self.callback(ref).status_code, 200)
+        paid = Ticket.objects.filter(status='paid')
+        self.assertEqual(paid.count(), 3)
+        self.assertEqual(len({t.ticket_code for t in paid}), 3)
+        self.assertTrue(all(t.buyer_phone == self.PHONE and t.quantity == 1 for t in paid))
+        self.assertEqual(self.regular.tickets_sold, 3)
+        self.sms_task.assert_called_once()          # one SMS/email task for the whole order
+        self.assertEqual(len(self.sms_task.call_args.kwargs['args'][0]), 3)
+
+    def test_duplicate_callbacks_issue_tickets_once(self):
+        self.buy(qty='2')
+        ref = Ticket.objects.get().paystack_ref
+        for _ in range(3):
+            self.assertEqual(self.callback(ref).status_code, 200)
+        self.assertEqual(Ticket.objects.filter(status='paid').count(), 2)
+        self.sms_task.assert_called_once()
+
+    def test_pending_then_failed_then_completed(self):
+        self.buy(qty='1')
+        ref = Ticket.objects.get().paystack_ref
+        self.callback(ref, 'PENDING')
+        self.assertEqual(Ticket.objects.get().status, 'pending')
+        self.callback(ref, 'FAILED')
+        self.assertEqual(Ticket.objects.get().status, 'cancelled')
+        self.assertEqual(Ticket.objects.filter(status='paid').count(), 0)
+        self.callback(ref, 'COMPLETED')                          # customer approved late
+        self.assertEqual(Ticket.objects.filter(status='paid').count(), 1)
+
+    def test_failed_callback_never_downgrades_paid_tickets(self):
+        self.buy(qty='1')
+        ref = Ticket.objects.get().paystack_ref
+        self.callback(ref, 'COMPLETED')
+        self.callback(ref, 'FAILED')
+        self.assertEqual(Ticket.objects.filter(status='paid').count(), 1)
+
+    def test_amount_below_ticket_price_is_rejected(self):
+        self.buy(qty='2')
+        ref = Ticket.objects.get().paystack_ref
+        self.callback(ref, 'COMPLETED', amount='1.00')
+        self.assertEqual(Ticket.objects.filter(status='paid').count(), 0)
+        self.callback(ref, 'COMPLETED', amount='103.00')         # 2 x 50 + 3% fee
+        self.assertEqual(Ticket.objects.filter(status='paid').count(), 2)
+
+    def test_net_of_fee_amount_still_accepted(self):
+        self.buy(qty='2')
+        self.callback(Ticket.objects.get().paystack_ref, 'COMPLETED', amount='100')
+        self.assertEqual(Ticket.objects.filter(status='paid').count(), 2)
+
+    def test_web_orders_cannot_be_settled_by_ussd_callback(self):
+        web = Ticket.objects.create(tier=self.regular, buyer_name='Web', buyer_email='w@example.com',
+                                    quantity=1, status='pending', paystack_ref='TKT-WEBORDER0001')
+        self.assertEqual(self.callback('TKT-WEBORDER0001', 'COMPLETED').status_code, 200)
+        web.refresh_from_db()
+        self.assertEqual(web.status, 'pending')
+
+    def test_unknown_ticket_reference_is_404(self):
+        self.assertEqual(self.callback('TKT-DOESNOTEXIST', 'COMPLETED').status_code, 404)
+
+    def test_collection_failure_cancels_order(self):
+        with mock.patch('apps.ussd.views._trigger_momo_payment', return_value=False):
+            out = self.buy(qty='1')
+        self.assertIn('Payment initiation failed', out['MSG'])
+        self.assertEqual(Ticket.objects.get().status, 'cancelled')
+
+    def test_sold_out_between_listing_and_payment(self):
+        self.flow(['920', '3', '1', '2', '2', 'Ama Serwaa'])      # 2 VIP in the cart
+        Ticket.objects.create(tier=self.vip, buyer_name='Other', buyer_email='o@example.com',
+                              quantity=2, status='paid')           # someone else buys both first
+        out = self.dial('1')
+        self.assertIn('remaining', out['MSG'])
+        self.assertEqual(Ticket.objects.filter(status='pending').count(), 0)
+        self.assertEqual([c for c in self.calls if 'collection' in c[0]], [])
+
+    def test_vote_payments_still_use_vote_flow(self):
+        # a USSD- reference must never be routed to the ticket handler
+        resp = self.callback('USSD-NOSUCHVOTE01', 'COMPLETED')
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(Ticket.objects.count(), 0)

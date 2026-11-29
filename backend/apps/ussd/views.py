@@ -38,12 +38,36 @@ def ss(sid, data): cache.set(f'nalo:{sid}', data, timeout=SESSION_TTL)
 def cs(sid):       cache.delete(f'nalo:{sid}')
 
 
+MAX_MSG = 120   # Nalo: MSG is "STRING (120 max.)"
+PAGE_SIZE = 5
+
+
+def _t(text, n):
+    """Truncate a dynamic name so menus stay inside Nalo's 120-char limit."""
+    text = str(text or '').replace('\n', ' ').strip()
+    return text if len(text) <= n else text[:n - 1].rstrip() + '.'
+
+
+def _money(value):
+    """50.00 -> '50', 52.5 -> '52.50' (short, USSD-friendly)."""
+    from decimal import Decimal
+    d = Decimal(str(value))
+    return f'{int(d)}' if d == d.to_integral_value() else f'{d:.2f}'
+
+
+def _clamp(msg):
+    if len(msg) > MAX_MSG:
+        logger.warning(f'USSD message over {MAX_MSG} chars ({len(msg)}); truncating: {msg!r}')
+        return msg[:MAX_MSG]
+    return msg
+
+
 def cont(uid, msisdn, msg):
-    return JsonResponse({"USERID": uid, "MSISDN": msisdn, "MSG": msg, "MSGTYPE": True})
+    return JsonResponse({"USERID": uid, "MSISDN": msisdn, "MSG": _clamp(msg), "MSGTYPE": True})
 
 
 def end(uid, msisdn, msg):
-    return JsonResponse({"USERID": uid, "MSISDN": msisdn, "MSG": msg, "MSGTYPE": False})
+    return JsonResponse({"USERID": uid, "MSISDN": msisdn, "MSG": _clamp(msg), "MSGTYPE": False})
 
 
 def _get_nalo_token():
@@ -127,7 +151,7 @@ def _generate_trans_hash(merchant_id, account_number, amount, reference):
     return trans_hash
 
 
-def _trigger_momo_payment(msisdn, amount, reference, description, account_name, network="MTN"):
+def _trigger_momo_payment(msisdn, amount, reference, description, account_name, network="MTN", kind='vote'):
     """
     Trigger a MoMo collection prompt on the user's phone via Nalo.
     Returns True if the request was accepted (payment is pending).
@@ -174,6 +198,7 @@ def _trigger_momo_payment(msisdn, amount, reference, description, account_name, 
             'description': description,
             'extra_data': {
                 'source': 'ussd',
+                'kind': kind,
                 'vote_reference': reference,
                 'platform': 'celervote'
             }
@@ -292,14 +317,6 @@ class USSDView(View):
         return JsonResponse({'status': 'ok', 'service': 'ussd', 'method': 'POST required for sessions'})
 
     def post(self, request):
-        # ── DEBUG: log the raw payload exactly as Nalo/MTN sent it ──
-        # This tells us whether the "Invalid/Unknown Account" error happens
-        # before the request reaches us (no log line) or after we respond.
-        try:
-            logger.info(f'RAW NALO BODY: {request.body!r}')
-        except Exception:
-            logger.info('RAW NALO BODY: <could not read body>')
-
         try:
             body = json.loads(request.body)
             if not isinstance(body, dict):
@@ -351,7 +368,8 @@ class USSDView(View):
             return cont(uid, msisdn,
                 "Welcome to CelerVote\n"
                 "1. Browse & Vote\n"
-                "2. Quick Vote (enter code)"
+                "2. Quick Vote (enter code)\n"
+                "3. Buy Tickets"
             )
 
         level = state.get('level')
@@ -362,7 +380,12 @@ class USSDView(View):
             elif userdata == '2':
                 ss(session_id, {'level': 'quick_code', 'network': network})
                 return cont(uid, msisdn, "Enter the 6-character\ncandidate code:")
+            elif userdata == '3':
+                return self._tk_show_events(uid, msisdn, session_id, {'network': network}, page=0)
             return end(uid, msisdn, "Invalid choice. Dial again.")
+
+        if level and level.startswith('tk_'):
+            return self._handle_ticket_level(level, uid, msisdn, session_id, state, userdata, network)
 
         if level == 'quick_code':
             return self._handle_quick_code(uid, msisdn, session_id, state, userdata, network)
@@ -424,19 +447,18 @@ class USSDView(View):
             state['level'] = 'quick_qty'
             ss(session_id, state)
             return cont(uid, msisdn,
-                f"Candidate: {candidate.name}\n"
-                f"Event: {event.title}\n"
-                f"Price: GHS {event.price_per_vote}/vote\n\n"
+                f"{_t(candidate.name, 22)}\n"
+                f"{_t(event.title, 22)}\n"
+                f"GHS {event.price_per_vote}/vote\n"
                 f"Enter number of votes:"
             )
         else:
             state['level'] = 'quick_confirm'
             ss(session_id, state)
             return cont(uid, msisdn,
-                f"Confirm your vote:\n"
-                f"Event: {event.title}\n"
-                f"Category: {category.name}\n"
-                f"Candidate: {candidate.name}\n\n"
+                f"Confirm vote:\n"
+                f"{_t(candidate.name, 24)}\n"
+                f"{_t(category.name, 24)}\n"
                 f"1. Confirm\n"
                 f"2. Cancel"
             )
@@ -454,15 +476,15 @@ class USSDView(View):
 
     def _show_events(self, uid, msisdn, session_id, state):
         from apps.events.models import Event
-        events = list(Event.objects.filter(status='active').order_by('-created_at')[:5])
+        events = list(Event.objects.filter(status='active').order_by('-created_at')[:4])
         if not events:
             return end(uid, msisdn, "No active events right now.\nTry again later.")
 
-        msg  = "Select an event:\n"
+        msg  = "Select event:\n"
         emap = {}
         for i, e in enumerate(events, 1):
-            paid_tag = " [Paid]" if e.is_paid else ""
-            msg += f"{i}. {e.title}{paid_tag}\n"
+            paid_tag = "*" if e.is_paid else ""     # * = paid
+            msg += f"{i}. {_t(e.title, 22)}{paid_tag}\n"
             emap[str(i)] = str(e.id)
 
         state.update({'level': 'events', 'emap': emap})
@@ -480,14 +502,14 @@ class USSDView(View):
         except Event.DoesNotExist:
             return end(uid, msisdn, "Event not found.")
 
-        cats = list(Category.objects.filter(event=event, is_active=True)[:5])
+        cats = list(Category.objects.filter(event=event, is_active=True)[:PAGE_SIZE])
         if not cats:
             return end(uid, msisdn, "No categories available.")
 
-        msg  = f"{event.title}\nSelect category:\n"
+        msg  = "Select category:\n"
         cmap = {}
         for i, c in enumerate(cats, 1):
-            msg += f"{i}. {c.name}\n"
+            msg += f"{i}. {_t(c.name, 20)}\n"
             cmap[str(i)] = str(c.id)
 
         state.update({
@@ -513,28 +535,38 @@ class USSDView(View):
         except Category.DoesNotExist:
             return end(uid, msisdn, "Category not found.")
 
-        cands = list(Candidate.objects.filter(category=cat, is_active=True)[:8])
+        state.update({'cat_id': str(cat.id), 'cat_name': cat.name, 'network': network})
+        return self._show_candidates(uid, msisdn, session_id, state, cat, page=0)
+
+    def _show_candidates(self, uid, msisdn, session_id, state, cat, page):
+        """One page (PAGE_SIZE) of candidates; '0' = next page. Keeps MSG <= 120 chars."""
+        from apps.events.models import Candidate
+        qs = Candidate.objects.filter(category=cat, is_active=True)
+        batch = list(qs[page * PAGE_SIZE: page * PAGE_SIZE + PAGE_SIZE + 1])
+        cands, has_more = batch[:PAGE_SIZE], len(batch) > PAGE_SIZE
         if not cands:
             return end(uid, msisdn, "No candidates available.")
 
-        msg     = f"{cat.name}\nSelect candidate:\n"
-        candmap = {}
+        msg, candmap = "Select candidate:\n", {}
         for i, cand in enumerate(cands, 1):
-            code = f" [{cand.code}]" if cand.code else ""
-            msg += f"{i}. {cand.name}{code}\n"
+            msg += f"{i}. {_t(cand.name, 20)}\n"
             candmap[str(i)] = str(cand.id)
+        if has_more:
+            msg += "0. More"
 
-        state.update({
-            'level':    'candidates',
-            'cat_id':   str(cat.id),
-            'cat_name': cat.name,
-            'candmap':  candmap,
-            'network':  network,
-        })
+        state.update({'level': 'candidates', 'candmap': candmap, 'cpage': page, 'cmore': has_more})
         ss(session_id, state)
         return cont(uid, msisdn, msg.strip())
 
     def _handle_candidate_choice(self, uid, msisdn, session_id, state, userdata, network):
+        if userdata == '0' and state.get('cmore'):
+            from apps.events.models import Category
+            try:
+                cat = Category.objects.get(id=state.get('cat_id'))
+            except Category.DoesNotExist:
+                return end(uid, msisdn, "Category not found.")
+            return self._show_candidates(uid, msisdn, session_id, state, cat, state.get('cpage', 0) + 1)
+
         candmap = state.get('candmap', {})
         if userdata not in candmap:
             return end(uid, msisdn, "Invalid choice. Dial again.")
@@ -557,16 +589,16 @@ class USSDView(View):
             ss(session_id, state)
             price = state.get('price', '0')
             return cont(uid, msisdn,
-                f"Candidate: {cand.name}\n"
-                f"Price: GHS {price}/vote\n\n"
+                f"{_t(cand.name, 24)}\n"
+                f"GHS {price}/vote\n"
                 f"Enter number of votes:"
             )
         else:
             state['level'] = 'confirm'
             ss(session_id, state)
             return cont(uid, msisdn,
-                f"Confirm vote:\n{cand.name}\n"
-                f"Code: #{cand.code}\n\n"
+                f"Confirm vote:\n{_t(cand.name, 24)}\n"
+                f"Code: #{cand.code}\n"
                 f"1. Confirm\n2. Cancel"
             )
 
@@ -602,12 +634,182 @@ class USSDView(View):
         ss(session_id, state)
 
         return cont(uid, msisdn,
-            f"Candidate: {cand_name}\n"
-            f"Votes: {qty}\n"
-            f"Total: GHS {total:.2f}\n\n"
-            f"Payment will be charged\nto your MoMo wallet.\n\n"
+            f"{_t(cand_name, 22)}\n"
+            f"{qty} vote(s): GHS {total:.2f}\n"
+            f"Pay with MoMo\n"
             f"1. Confirm & Pay\n"
             f"2. Cancel"
+        )
+
+    # ── Ticket sales ──────────────────────────────────────────────────────────
+    TK_EVENTS_PER_PAGE = 4
+    TK_MAX_TIERS       = 4
+    TK_MAX_QTY         = 10
+
+    def _tk_available_events(self):
+        """Published, upcoming ticket events that still have a tier on sale."""
+        from django.utils import timezone
+        from apps.tickets.models import TicketEvent
+        now = timezone.now()
+        out = []
+        qs = TicketEvent.objects.filter(
+            is_active=True, is_published=True, event_date__gte=now
+        ).order_by('event_date').prefetch_related('tiers')
+        for e in qs[:12]:
+            if e.end_date and e.end_date < now:
+                continue
+            if any(t.is_active and not t.is_sold_out for t in e.tiers.all()):
+                out.append(e)
+        return out
+
+    def _tk_available_tiers(self, event):
+        return [t for t in event.tiers.filter(is_active=True) if not t.is_sold_out][:self.TK_MAX_TIERS]
+
+    def _tk_show_events(self, uid, msisdn, session_id, state, page):
+        events = self._tk_available_events()
+        per = self.TK_EVENTS_PER_PAGE
+        chunk, has_more = events[page * per: page * per + per], len(events) > page * per + per
+        if not chunk:
+            cs(session_id)
+            return end(uid, msisdn, "No tickets on sale\nright now.")
+
+        msg, emap = "Select event:\n", {}
+        for i, e in enumerate(chunk, 1):
+            msg += f"{i}. {_t(e.title, 14)} {e.event_date.strftime('%d%b')}\n"
+            emap[str(i)] = str(e.id)
+        if has_more:
+            msg += "0. More"
+        state.update({'level': 'tk_events', 'tk_emap': emap, 'tk_page': page, 'tk_more': has_more})
+        ss(session_id, state)
+        return cont(uid, msisdn, msg.strip())
+
+    def _handle_ticket_level(self, level, uid, msisdn, session_id, state, userdata, network):
+        from apps.tickets.models import TicketEvent, TicketTier
+        state['network'] = network
+
+        if level == 'tk_events':
+            if userdata == '0' and state.get('tk_more'):
+                return self._tk_show_events(uid, msisdn, session_id, state, state.get('tk_page', 0) + 1)
+            event_id = state.get('tk_emap', {}).get(userdata)
+            if not event_id:
+                return end(uid, msisdn, "Invalid choice. Dial again.")
+            try:
+                event = TicketEvent.objects.get(id=event_id)
+            except TicketEvent.DoesNotExist:
+                return end(uid, msisdn, "Event not found.")
+            tiers = self._tk_available_tiers(event)
+            if not tiers:
+                cs(session_id)
+                return end(uid, msisdn, "Sold out.")
+            msg, tmap = "Select ticket:\n", {}
+            for i, t in enumerate(tiers, 1):
+                msg += f"{i}. {_t(t.name, 10)} GHS {_money(t.price)}\n"
+                tmap[str(i)] = str(t.id)
+            state.update({'level': 'tk_tiers', 'tk_event_id': str(event.id), 'tk_tmap': tmap})
+            ss(session_id, state)
+            return cont(uid, msisdn, msg.strip())
+
+        if level == 'tk_tiers':
+            tier_id = state.get('tk_tmap', {}).get(userdata)
+            if not tier_id:
+                return end(uid, msisdn, "Invalid choice. Dial again.")
+            try:
+                tier = TicketTier.objects.select_related('event').get(id=tier_id)
+            except TicketTier.DoesNotExist:
+                return end(uid, msisdn, "Ticket not found.")
+            remaining = tier.tickets_remaining
+            if remaining < 1:
+                cs(session_id)
+                return end(uid, msisdn, "Sold out.")
+            max_qty = min(self.TK_MAX_QTY, remaining)
+            state.update({'level': 'tk_qty', 'tk_tier_id': str(tier.id), 'tk_max_qty': max_qty})
+            ss(session_id, state)
+            return cont(uid, msisdn,
+                f"{_t(tier.name, 20)} GHS {_money(tier.price)}\n"
+                f"{remaining} left\n"
+                f"How many tickets?\n(1-{max_qty})"
+            )
+
+        if level == 'tk_qty':
+            max_qty = int(state.get('tk_max_qty', 1))
+            try:
+                qty = int(userdata)
+                if qty < 1 or qty > max_qty:
+                    raise ValueError
+            except ValueError:
+                return cont(uid, msisdn, f"Invalid number.\nEnter tickets (1-{max_qty}):")
+            state.update({'level': 'tk_name', 'tk_qty': qty})
+            ss(session_id, state)
+            return cont(uid, msisdn, "Enter your name\nfor the ticket:")
+
+        if level == 'tk_name':
+            name = ' '.join(userdata.split())
+            if len(name) < 2 or len(name) > 40:
+                return cont(uid, msisdn, "Enter your name\n(2-40 letters):")
+            try:
+                tier = TicketTier.objects.select_related('event').get(id=state.get('tk_tier_id'))
+            except TicketTier.DoesNotExist:
+                return end(uid, msisdn, "Ticket not found.")
+            from apps.payments.models import calculate_fee, total_with_fee
+            qty  = int(state['tk_qty'])
+            base = tier.price * qty
+            fee, total = calculate_fee(base), total_with_fee(base)
+            state.update({'level': 'tk_confirm', 'tk_name': name})
+            ss(session_id, state)
+            return cont(uid, msisdn,
+                f"{qty}x {_t(tier.name, 12)}\n"
+                f"Price GHS {_money(base)}\n"
+                f"Fee GHS {_money(fee)}\n"
+                f"Total GHS {_money(total)}\n"
+                f"1. Pay  2. Cancel"
+            )
+
+        if level == 'tk_confirm':
+            if userdata == '2':
+                cs(session_id)
+                return end(uid, msisdn, "Cancelled.\nThank you.")
+            if userdata != '1':
+                return end(uid, msisdn, "Invalid input. Dial again.")
+            return self._tk_initiate_payment(uid, msisdn, session_id, state, network)
+
+        return end(uid, msisdn, "Session expired. Dial again.")
+
+    def _tk_initiate_payment(self, uid, msisdn, session_id, state, network):
+        from apps.tickets.services import create_ussd_ticket_order
+        cs(session_id)
+
+        try:
+            user  = _get_ussd_user(msisdn, name=state.get('tk_name'))
+            order = create_ussd_ticket_order(
+                tier_id=state['tk_tier_id'], quantity=int(state['tk_qty']),
+                buyer_name=state['tk_name'], buyer_phone=_clean_phone(msisdn), user=user,
+            )
+        except ValueError as e:              # sold out, event over, ...
+            return end(uid, msisdn, _t(str(e), 100))
+        except Exception:
+            logger.exception('USSD ticket order creation failed; not charging')
+            return end(uid, msisdn, "Could not start payment.\nPlease try again later.")
+
+        ticket, ref, total = order['ticket'], order['reference'], order['total_charged']
+        ok = _trigger_momo_payment(
+            msisdn=msisdn,
+            amount=total,
+            reference=ref,
+            description=f"CelerVote: {ticket.quantity} x {ticket.tier.name} ticket(s)"[:100],
+            account_name=state.get('tk_name') or 'CelerVote User',
+            network=network,
+            kind='ticket',
+        )
+        if not ok:
+            ticket.status = 'cancelled'
+            ticket.save(update_fields=['status'])
+            return end(uid, msisdn, "Payment initiation failed.\nPlease try again.")
+
+        return end(uid, msisdn,
+            f"Payment request sent.\n"
+            f"GHS {_money(total)}\n"
+            f"Approve the MoMo prompt.\n"
+            f"Tickets arrive by SMS."
         )
 
     def _cast_or_pay(self, uid, msisdn, session_id, state, phone, network):
@@ -677,9 +879,9 @@ class USSDView(View):
 
         if ok:
             return end(uid, msisdn,
-                f"Payment request sent!\n"
-                f"Amount: GHS {total:.2f}\n\n"
-                f"Approve the MoMo prompt\non your phone to cast\nyour {qty} vote(s).\n\n"
+                f"Payment request sent.\n"
+                f"GHS {total:.2f}\n"
+                f"Approve the MoMo prompt\nto cast {qty} vote(s).\n"
                 f"Ref: {ref[-8:]}"
             )
         else:
@@ -718,12 +920,76 @@ class USSDView(View):
         cand_name = state.get('cand_name', 'Candidate')
 
         if result.get('success'):
-            return end(uid, msisdn, f"Vote recorded! ✓\n{cand_name}\nThank you for voting\non CelerVote!")
+            return end(uid, msisdn, f"Vote recorded!\n{_t(cand_name, 24)}\nThank you for voting\non CelerVote!")
         else:
             err = result.get('error', '')
             if 'already' in err.lower():
                 return end(uid, msisdn, "You already voted\nin this category.")
             return end(uid, msisdn, f"Vote failed.\n{err}\nTry again.")
+
+
+def _ussd_ticket_callback(reference, status, body, success_states, failed_states):
+    """
+    Nalo MoMo callback for a USSD *ticket* order (reference TKT-...).
+
+    Only orders created by the USSD flow (notifications_sent.source == 'ussd') may be
+    settled here, so this endpoint can never confirm a web-checkout order.
+    """
+    from decimal import Decimal, InvalidOperation
+    from apps.tickets.models import Ticket
+    from apps.tickets.services import verify_ticket_payment
+
+    try:
+        order = Ticket.objects.select_related('tier').get(paystack_ref=reference)
+    except Ticket.DoesNotExist:
+        logger.error(f'Nalo ticket callback: unknown ref={reference}')
+        return JsonResponse({'status': 'error', 'message': 'reference not found'}, status=404)
+
+    if (order.notifications_sent or {}).get('source') != 'ussd':
+        logger.warning(f'Nalo ticket callback: ref={reference} is not a USSD order; ignoring')
+        return JsonResponse({'status': 'noted'})
+
+    if order.status == 'paid':
+        return JsonResponse({'status': 'ok', 'message': 'already issued'})
+
+    if status in failed_states:
+        if order.status == 'pending':
+            order.status = 'cancelled'
+            order.save(update_fields=['status'])
+        logger.warning(f'Nalo ticket callback: payment failed ref={reference} status={status}')
+        return JsonResponse({'status': 'noted'})
+
+    if status not in success_states:
+        logger.info(f'Nalo ticket callback: interim status={status!r} ref={reference}; no action')
+        return JsonResponse({'status': 'noted'})
+
+    # If Nalo reports an amount, it must at least cover the ticket price.
+    # (The service fee is excluded so a net-of-fee amount does not reject real payments.)
+    if body.get('amount') not in (None, ''):
+        try:
+            paid, base = Decimal(str(body['amount'])), order.tier.price * order.quantity
+            if paid < base:
+                logger.error(f'Nalo ticket callback: amount mismatch ref={reference} paid={paid} base={base}')
+                return JsonResponse({'status': 'noted', 'message': 'amount mismatch'})
+        except (InvalidOperation, ValueError):
+            logger.warning(f'Nalo ticket callback: unreadable amount {body.get("amount")!r} ref={reference}')
+
+    if order.status == 'cancelled':
+        # e.g. an earlier FAILED notification followed by a COMPLETED one
+        order.status = 'pending'
+        order.save(update_fields=['status'])
+
+    try:
+        tickets, result = verify_ticket_payment(reference, webhook_payload=body, confirmed=True)
+    except Exception:
+        logger.exception(f'Nalo ticket callback: fulfilment crashed ref={reference}')
+        return JsonResponse({'status': 'error'}, status=500)   # let Nalo retry
+
+    if tickets:
+        logger.info(f'Nalo ticket callback: {len(tickets)} ticket(s) issued ref={reference} ({result})')
+    else:
+        logger.error(f'Nalo ticket callback: not issued ref={reference}: {result}')
+    return JsonResponse({'status': 'ok'})
 
 
 # ── Nalo MoMo Payment Callback ────────────────────────────────────────────────
@@ -747,6 +1013,9 @@ class NaloPaymentCallbackView(View):
         success_states = {'success', 'successful', 'completed', 'paid', 'approved', 'true', '1'}
         failed_states  = {'failed', 'failure', 'cancelled', 'canceled', 'declined',
                           'rejected', 'expired', 'error', 'false', '0'}
+
+        if str(reference).startswith('TKT-'):
+            return _ussd_ticket_callback(reference, status, body, success_states, failed_states)
 
         if status not in success_states:
             if status in failed_states:

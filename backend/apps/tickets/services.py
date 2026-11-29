@@ -13,10 +13,8 @@ logger = logging.getLogger(__name__)
 nalo_checkout = NaloCheckoutService()
 
 
-def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_phone, user,
-                            callback_url='', referral_url=''):
-    """Create a pending ticket order and open a Nalo hosted-checkout session."""
-    tier  = TicketTier.objects.select_related('event').get(id=tier_id)
+def _assert_purchasable(tier, quantity):
+    """Raise ValueError unless `quantity` tickets of `tier` can be bought right now."""
     event = tier.event
 
     # Reject if event is no longer active or published
@@ -37,6 +35,52 @@ def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_ph
 
     if tier.tickets_remaining < quantity:
         raise ValueError(f'Only {tier.tickets_remaining} tickets remaining.')
+
+
+def create_ussd_ticket_order(tier_id, quantity, buyer_name, buyer_phone, user):
+    """
+    Create a pending ticket order for a USSD purchase.
+
+    No hosted checkout is opened: the caller sends a direct MoMo prompt using the
+    returned reference. The order is tagged source=ussd so only the USSD payment
+    callback may fulfil it. Customer is billed base + service fee, exactly like web.
+    """
+    tier = TicketTier.objects.select_related('event').get(id=tier_id)
+    _assert_purchasable(tier, quantity)
+
+    base_amount   = tier.price * quantity
+    service_fee   = calculate_fee(base_amount)
+    total_charged = total_with_fee(base_amount)
+
+    reference = f"TKT-{uuid.uuid4().hex[:12].upper()}"
+    ticket = Ticket.objects.create(
+        tier         = tier,
+        buyer        = user,
+        buyer_name   = buyer_name,
+        buyer_email  = '',            # phone-only buyer: no email is sent
+        buyer_phone  = buyer_phone,
+        quantity     = quantity,
+        total_amount = base_amount,
+        status       = 'pending',
+        paystack_ref = reference,
+        notifications_sent = {'source': 'ussd'},
+    )
+    return {
+        'ticket':        ticket,
+        'reference':     reference,
+        'base_amount':   base_amount,
+        'service_fee':   service_fee,
+        'total_charged': total_charged,
+    }
+
+
+def initiate_ticket_payment(tier_id, quantity, buyer_name, buyer_email, buyer_phone, user,
+                            callback_url='', referral_url=''):
+    """Create a pending ticket order and open a Nalo hosted-checkout session."""
+    tier  = TicketTier.objects.select_related('event').get(id=tier_id)
+    event = tier.event
+
+    _assert_purchasable(tier, quantity)
 
     # Create ONE pending order ticket — will be split into individual tickets on payment success.
     # If no email provided, generate a dummy from phone.
@@ -105,13 +149,16 @@ def _order_tickets(order, reference):
     return all_order_tickets or [order]
 
 
-def verify_ticket_payment(reference, webhook_payload=None):
+def verify_ticket_payment(reference, webhook_payload=None, confirmed=False):
     """
     Confirm a ticket payment with Nalo and create one individual ticket per quantity purchased.
 
     `webhook_payload` is passed by the Nalo webhook. A COMPLETED webhook whose amount
     matches what we billed is accepted directly; anything else is confirmed by asking
     Nalo's status endpoint, so a bare/forged call can never mint tickets.
+    `confirmed=True` means the caller has already authenticated the payment (the
+    USSD MoMo callback, which has no Nalo status endpoint to ask) and skips the
+    remote check. Never pass it for unauthenticated input.
     Returns (tickets, "success" | "already_paid") or (None, <message>).
     """
     try:
@@ -119,7 +166,7 @@ def verify_ticket_payment(reference, webhook_payload=None):
     except Ticket.DoesNotExist:
         return None, "Ticket not found."
 
-    if order.status != 'paid':
+    if order.status != 'paid' and not confirmed:
         expected = total_with_fee(order.tier.price * order.quantity)
         confirmed = False
 
