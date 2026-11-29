@@ -793,4 +793,5 @@ class USSDView(View):
             return end(uid, msisdn, _t(str(e), 100))
         except Exception:
             logger.exception('USSD ticket order creation failed; not charging')
-            return end(uid, msisdn, "Could not start payment.\
+            return end(uid, msisdn, "Could not start payment.\nPlease try again later.")
+        
