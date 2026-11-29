@@ -74,16 +74,16 @@ def _get_nalo_token():
     """Get a fresh Nalo API token (no caching to avoid expiration)."""
     auth_key = getattr(settings, 'NALO_CLIENT_ID', '')
     merchant_id = getattr(settings, 'NALOPAY_MERCHANT_ID', '')
-    
+
     logger.info(f'Nalo token: auth_key={bool(auth_key)}, merchant_id={bool(merchant_id)}')
-    
+
     if not auth_key:
         logger.error('NALO_CLIENT_ID missing from environment')
         return None
-    
+
     try:
         payload = {'merchant_id': merchant_id}
-        
+
         resp = _requests.post(
             NALO_TOKEN_URL,
             headers={
@@ -94,28 +94,28 @@ def _get_nalo_token():
             timeout=10,
         )
         logger.info(f'Nalo token response status: {resp.status_code}')
-        
+
         if resp.status_code != 200:
             logger.warning(f'Nalo token HTTP error: {resp.status_code} - {resp.text[:200]}')
             return None
-        
+
         data = resp.json()
         logger.info(f'Nalo token response: success={data.get("success")}')
-        
+
         # Extract token from response
         token = None
         if data.get('success') and data.get('data', {}).get('token'):
             token = data['data']['token']
         elif data.get('token'):
             token = data['token']
-        
+
         if token:
             logger.info(f'Fresh Nalo token obtained')
             return token
-        
+
         logger.error(f'Nalo: could not extract token from response')
         return None
-        
+
     except Exception as e:
         logger.error(f'Nalo token error: {e}')
         return None
@@ -131,22 +131,22 @@ def _generate_trans_hash(merchant_id, account_number, amount, reference):
     if not client_secret:
         logger.error('NALO_CLIENT_SECRET missing for trans_hash generation')
         return ''
-    
+
     # Format amount with EXACTLY TWO decimal places
     amount_str = f"{float(amount):.2f}"
-    
+
     # Concatenate fields in the required order (NO separators)
     message = f"{merchant_id}{account_number}{amount_str}{reference}"
-    
+
     logger.info(f"trans_hash message: {message}")
-    
+
     # Generate HMAC SHA256
     trans_hash = hmac.new(
         client_secret.encode(),
         message.encode(),
         hashlib.sha256
     ).hexdigest()
-    
+
     logger.info(f'Generated trans_hash for {reference}: {trans_hash[:32]}...')
     return trans_hash
 
@@ -155,22 +155,26 @@ def _trigger_momo_payment(msisdn, amount, reference, description, account_name, 
     """
     Trigger a MoMo collection prompt on the user's phone via Nalo.
     Returns True if the request was accepted (payment is pending).
+
+    IMPORTANT: Nalo's collection API expects these field names:
+      customer_number, customer_name, payby, order_id, item_desc, isussd
+    (not account_number / account_name / network / reference / description).
     """
     token = _get_nalo_token()
     if not token:
         logger.error('Nalo: could not get API token')
         return False
-    
+
     try:
         clean_phone = msisdn.replace('+', '').replace(' ', '')
-        
+
         if clean_phone.startswith('233'):
             account_number = '0' + clean_phone[3:]
         elif clean_phone.startswith('0'):
             account_number = clean_phone
         else:
             account_number = clean_phone
-        
+
         network_map = {
             'MTN': 'MTN',
             'VODAFONE': 'TELECEL',
@@ -179,23 +183,24 @@ def _trigger_momo_payment(msisdn, amount, reference, description, account_name, 
             'TIGO': 'AT',
             'AIRTEL': 'AT',
         }
-        
+
         network_value = network_map.get(network.upper(), 'MTN')
         amount_decimal = round(float(amount), 2)
         merchant_id = getattr(settings, 'NALOPAY_MERCHANT_ID', '')
         trans_hash = _generate_trans_hash(merchant_id, account_number, amount_decimal, reference)
-        
+
         payload = {
             'merchant_id': merchant_id,
             'service_name': 'MOMO_TRANSACTION',
             'trans_hash': trans_hash,
-            'account_number': account_number,
-            'account_name': account_name,
-            'network': network_value,
+            'customer_number': account_number,   # was account_number
+            'customer_name': account_name,       # was account_name
+            'payby': network_value,              # was network
             'amount': amount_decimal,
-            'reference': reference,
+            'order_id': reference,               # was reference
             'callback': getattr(settings, 'BACKEND_URL', 'https://celervote.up.railway.app').rstrip('/') + '/api/v1/ussd/payment-callback/',
-            'description': description,
+            'item_desc': description,            # was description
+            'isussd': 1,                         # USSD request: skip OTP, send prompt to handset
             'extra_data': {
                 'source': 'ussd',
                 'kind': kind,
@@ -203,23 +208,23 @@ def _trigger_momo_payment(msisdn, amount, reference, description, account_name, 
                 'platform': 'celervote'
             }
         }
-        
+
         headers = {
             'Content-Type': 'application/json',
             'token': token
         }
-        
+
         logger.info(f'Nalo collection payload: {payload}')
-        
+
         resp = _requests.post(
             NALO_COLLECT_URL,
             json=payload,
             headers=headers,
             timeout=15,
         )
-        
+
         logger.info(f'Nalo collection response: {resp.status_code} - {resp.text[:500]}')
-        
+
         if resp.status_code in (200, 201, 202):
             data = resp.json()
             if data.get('success'):
@@ -228,10 +233,10 @@ def _trigger_momo_payment(msisdn, amount, reference, description, account_name, 
             else:
                 logger.warning(f'Nalo collection failed: {data.get("code")} - {data.get("error")}')
                 return False
-        
+
         logger.warning(f'Nalo collection HTTP error: {resp.status_code}')
         return False
-        
+
     except Exception as e:
         logger.error(f'Nalo collection error: {e}')
         return False
@@ -281,22 +286,22 @@ def _send_sms_confirmation(msisdn, cand_name, qty, reference):
     """Send SMS to voter after successful MoMo payment and vote cast."""
     if not msisdn:
         return
-    
+
     try:
         msg = f"CelerVote: Your {qty} vote(s) for {cand_name} have been recorded! Ref: {reference[-8:]}. Thank you."
-        
+
         token = _get_nalo_token()
         if not token:
             logger.info(f'SMS not sent (no token): {msg}')
             return
-        
+
         headers = {
             'Content-Type': 'application/json',
             'token': token
         }
-        
+
         clean_phone = msisdn.replace('+', '').replace(' ', '')
-        
+
         _requests.post(
             'https://api.nalopay.com/clientapi/sms/',
             json={'msisdn': clean_phone, 'message': msg},
@@ -788,399 +793,4 @@ class USSDView(View):
             return end(uid, msisdn, _t(str(e), 100))
         except Exception:
             logger.exception('USSD ticket order creation failed; not charging')
-            return end(uid, msisdn, "Could not start payment.\nPlease try again later.")
-
-        ticket, ref, total = order['ticket'], order['reference'], order['total_charged']
-        ok = _trigger_momo_payment(
-            msisdn=msisdn,
-            amount=total,
-            reference=ref,
-            description=f"CelerVote: {ticket.quantity} x {ticket.tier.name} ticket(s)"[:100],
-            account_name=state.get('tk_name') or 'CelerVote User',
-            network=network,
-            kind='ticket',
-        )
-        if not ok:
-            ticket.status = 'cancelled'
-            ticket.save(update_fields=['status'])
-            return end(uid, msisdn, "Payment initiation failed.\nPlease try again.")
-
-        return end(uid, msisdn,
-            f"Payment request sent.\n"
-            f"GHS {_money(total)}\n"
-            f"Approve the MoMo prompt.\n"
-            f"Tickets arrive by SMS."
-        )
-
-    def _cast_or_pay(self, uid, msisdn, session_id, state, phone, network):
-        if state.get('is_paid'):
-            return self._initiate_payment(uid, msisdn, session_id, state, phone, network)
-        return self._cast_vote(uid, msisdn, session_id, state, phone)
-
-    def _initiate_payment(self, uid, msisdn, session_id, state, phone, network):
-        qty   = state.get('quantity', 1)
-        total = state.get('total', 0)
-        ref   = f'USSD-{uuid.uuid4().hex[:12].upper()}'
-        cand_name = state.get('cand_name', 'Voter')
-
-        clean = _clean_phone(phone)
-        user = _get_ussd_user(phone)
-
-        account_name = user.name or 'CelerVote User'
-
-        pending = {
-            'reference':  ref,
-            'msisdn':     phone,
-            'event_id':   state.get('event_id'),
-            'cat_id':     state.get('cat_id'),
-            'cand_id':    state.get('cand_id'),
-            'cand_name':  cand_name,
-            'quantity':   qty,
-            'total':      total,
-            'network':    network,
-        }
-        # The Payment row MUST exist before we charge anyone: cast_vote() for a
-        # paid event refuses to run without it, so a charge with no row = money
-        # taken and no vote. If we can't record it, don't send the MoMo prompt.
-        try:
-            from apps.events.models import Event
-            from apps.payments.models import Payment
-
-            event = Event.objects.get(id=state['event_id'])
-            Payment.objects.create(
-                user=user,
-                event=event,
-                reference=ref,
-                amount=total,
-                currency=event.currency,
-                votes_bought=qty,
-                email=user.email,
-                phone=clean,
-                category_id=state.get('cat_id'),
-                candidate_id=state.get('cand_id'),
-            )
-        except Exception:
-            logger.exception('USSD payment DB record failed; not charging')
-            cs(session_id)
-            return end(uid, msisdn, "Could not start payment.\nPlease try again later\nor vote via: celervote.com")
-
-        cache.set(f'ussd_payment:{ref}', pending, timeout=PAYMENT_TTL)
-
-        ok = _trigger_momo_payment(
-            msisdn=phone,
-            amount=total,
-            reference=ref,
-            description=f'CelerVote: {qty} vote(s) for {cand_name}',
-            account_name=account_name,
-            network=network,
-        )
-
-        cs(session_id)
-
-        if ok:
-            return end(uid, msisdn,
-                f"Payment request sent.\n"
-                f"GHS {total:.2f}\n"
-                f"Approve the MoMo prompt\nto cast {qty} vote(s).\n"
-                f"Ref: {ref[-8:]}"
-            )
-        else:
-            cache.delete(f'ussd_payment:{ref}')
-            return end(uid, msisdn,
-                "Payment initiation failed.\n"
-                "Please try again or\nvote via: celervote.com"
-            )
-
-    def _cast_vote(self, uid, msisdn, session_id, state, phone):
-        from apps.events.models import Event, Category, Candidate
-
-        try:
-            event     = Event.objects.get(id=state.get('event_id'))
-            category  = Category.objects.get(id=state.get('cat_id'))
-            candidate = Candidate.objects.get(id=state.get('cand_id'))
-        except Exception as e:
-            logger.error(f'USSD cast_vote lookup: {e}')
-            cs(session_id)
-            return end(uid, msisdn, "Error processing vote.\nPlease try again.")
-
-        user = _get_ussd_user(phone)
-
-        from apps.voting.services import VoteCaster
-        try:
-            result = VoteCaster(event, user, request=None, ip='127.0.0.1').cast_vote(
-                category_id=str(category.id),
-                candidate_ids=[str(candidate.id)],
-            )
-        except Exception as e:
-            logger.error(f'USSD VoteCaster: {e}')
-            cs(session_id)
-            return end(uid, msisdn, "Error recording vote.\nPlease try again.")
-
-        cs(session_id)
-        cand_name = state.get('cand_name', 'Candidate')
-
-        if result.get('success'):
-            return end(uid, msisdn, f"Vote recorded!\n{_t(cand_name, 24)}\nThank you for voting\non CelerVote!")
-        else:
-            err = result.get('error', '')
-            if 'already' in err.lower():
-                return end(uid, msisdn, "You already voted\nin this category.")
-            return end(uid, msisdn, f"Vote failed.\n{err}\nTry again.")
-
-
-def _ussd_ticket_callback(reference, status, body, success_states, failed_states):
-    """
-    Nalo MoMo callback for a USSD *ticket* order (reference TKT-...).
-
-    Only orders created by the USSD flow (notifications_sent.source == 'ussd') may be
-    settled here, so this endpoint can never confirm a web-checkout order.
-    """
-    from decimal import Decimal, InvalidOperation
-    from apps.tickets.models import Ticket
-    from apps.tickets.services import verify_ticket_payment
-
-    try:
-        order = Ticket.objects.select_related('tier').get(paystack_ref=reference)
-    except Ticket.DoesNotExist:
-        logger.error(f'Nalo ticket callback: unknown ref={reference}')
-        return JsonResponse({'status': 'error', 'message': 'reference not found'}, status=404)
-
-    if (order.notifications_sent or {}).get('source') != 'ussd':
-        logger.warning(f'Nalo ticket callback: ref={reference} is not a USSD order; ignoring')
-        return JsonResponse({'status': 'noted'})
-
-    if order.status == 'paid':
-        return JsonResponse({'status': 'ok', 'message': 'already issued'})
-
-    if status in failed_states:
-        if order.status == 'pending':
-            order.status = 'cancelled'
-            order.save(update_fields=['status'])
-        logger.warning(f'Nalo ticket callback: payment failed ref={reference} status={status}')
-        return JsonResponse({'status': 'noted'})
-
-    if status not in success_states:
-        logger.info(f'Nalo ticket callback: interim status={status!r} ref={reference}; no action')
-        return JsonResponse({'status': 'noted'})
-
-    # If Nalo reports an amount, it must at least cover the ticket price.
-    # (The service fee is excluded so a net-of-fee amount does not reject real payments.)
-    if body.get('amount') not in (None, ''):
-        try:
-            paid, base = Decimal(str(body['amount'])), order.tier.price * order.quantity
-            if paid < base:
-                logger.error(f'Nalo ticket callback: amount mismatch ref={reference} paid={paid} base={base}')
-                return JsonResponse({'status': 'noted', 'message': 'amount mismatch'})
-        except (InvalidOperation, ValueError):
-            logger.warning(f'Nalo ticket callback: unreadable amount {body.get("amount")!r} ref={reference}')
-
-    if order.status == 'cancelled':
-        # e.g. an earlier FAILED notification followed by a COMPLETED one
-        order.status = 'pending'
-        order.save(update_fields=['status'])
-
-    try:
-        tickets, result = verify_ticket_payment(reference, webhook_payload=body, confirmed=True)
-    except Exception:
-        logger.exception(f'Nalo ticket callback: fulfilment crashed ref={reference}')
-        return JsonResponse({'status': 'error'}, status=500)   # let Nalo retry
-
-    if tickets:
-        logger.info(f'Nalo ticket callback: {len(tickets)} ticket(s) issued ref={reference} ({result})')
-    else:
-        logger.error(f'Nalo ticket callback: not issued ref={reference}: {result}')
-    return JsonResponse({'status': 'ok'})
-
-
-# ── Nalo MoMo Payment Callback ────────────────────────────────────────────────
-@method_decorator(csrf_exempt, name='dispatch')
-class NaloPaymentCallbackView(View):
-
-    def post(self, request):
-        try:
-            body = json.loads(request.body)
-        except Exception:
-            body = request.POST.dict()
-
-        logger.info(f'Nalo callback received: {body}')
-
-        reference = body.get('reference') or body.get('ref') or body.get('externalRef') or body.get('order_id', '')
-        status = str(body.get('status', '')).lower()
-
-        # Nalo sends COMPLETED / PENDING / FAILED (see NaloCheckoutWebhookView).
-        # PENDING is an interim notification, NOT a failure: previously anything
-        # that wasn't a success word was written to the DB as a permanent FAILED.
-        success_states = {'success', 'successful', 'completed', 'paid', 'approved', 'true', '1'}
-        failed_states  = {'failed', 'failure', 'cancelled', 'canceled', 'declined',
-                          'rejected', 'expired', 'error', 'false', '0'}
-
-        if str(reference).startswith('TKT-'):
-            return _ussd_ticket_callback(reference, status, body, success_states, failed_states)
-
-        if status not in success_states:
-            if status in failed_states:
-                logger.warning(f'Nalo callback: payment failed for ref={reference}, status={status}')
-                try:
-                    from apps.payments.models import Payment
-                    # Only a still-pending payment may be marked failed; never
-                    # downgrade a payment that already succeeded.
-                    Payment.objects.filter(
-                        reference=reference, status=Payment.Status.PENDING
-                    ).update(status=Payment.Status.FAILED, paystack_data=body)
-                except Exception:
-                    logger.exception('Nalo callback: could not mark payment failed')
-            else:
-                logger.info(f'Nalo callback: interim status={status!r} for ref={reference}; no action')
-            return JsonResponse({'status': 'noted'})
-
-        pending = cache.get(f'ussd_payment:{reference}')
-        if not pending:
-            try:
-                from apps.payments.models import Payment as PaymentModel
-                pay_obj = PaymentModel.objects.get(reference=reference)
-                pending = {
-                    'reference': reference,
-                    'event_id':  str(pay_obj.event_id),
-                    'cat_id':    str(pay_obj.category_id),
-                    'cand_id':   str(pay_obj.candidate_id),
-                    'quantity':  pay_obj.votes_bought or 1,
-                    'msisdn':    pay_obj.phone or '',
-                    'cand_name': '',
-                    'network':   'MTN',
-                }
-            except Exception as e:
-                logger.error(f'Nalo callback: no pending payment found for ref={reference}: {e}')
-                return JsonResponse({'status': 'error', 'message': 'reference not found'}, status=404)
-
-        try:
-            from apps.payments.models import Payment as PaymentModel
-            PaymentModel.objects.filter(reference=reference).update(
-                status=PaymentModel.Status.SUCCESS,
-                paystack_data=body,
-            )
-        except Exception as e:
-            logger.warning(f'Nalo callback: payment status update failed: {e}')
-
-        from apps.voting.models import Vote
-
-        # ── RACE CONDITION FIX ────────────────────────────────────────────
-        # Nalo sometimes fires the callback twice within milliseconds.
-        # Without a mutex, both calls read Vote.exists()=False simultaneously,
-        # both proceed to cast_vote(qty=N), and you get 2×N votes.
-        # We use a cache lock: first caller sets it and proceeds,
-        # second caller finds it set and exits immediately.
-        lock_key = f'nalo_cast_lock:{reference}'
-        lock_acquired = cache.add(lock_key, '1', timeout=60)  # atomic set-if-not-exists
-        if not lock_acquired:
-            logger.warning(f'Nalo callback: duplicate callback blocked by lock for ref={reference}')
-            return JsonResponse({'status': 'ok', 'message': 'duplicate blocked'})
-
-        if Vote.objects.filter(payment_ref=reference).exists():
-            logger.info(f'Nalo callback: vote already cast for ref={reference}')
-            cache.delete(f'ussd_payment:{reference}')
-            cache.delete(lock_key)
-            return JsonResponse({'status': 'ok', 'message': 'already cast'})
-
-        try:
-            from apps.events.models import Event
-            from apps.voting.services import VoteCaster
-
-            event = Event.objects.get(id=pending['event_id'])
-            msisdn = pending.get('msisdn', '')
-
-            user = _get_ussd_user(msisdn) if _clean_phone(msisdn) else None
-
-            caster = VoteCaster(event=event, voter=user, request=None, ip='127.0.0.1')
-            result = caster.cast_vote(
-                category_id=str(pending['cat_id']),
-                candidate_ids=[str(pending['cand_id'])],
-                payment_ref=reference,
-                quantity=int(pending.get('quantity', 1)),
-            )
-
-            if result.get('success'):
-                logger.info(f'Nalo callback: vote cast successfully for ref={reference}')
-                cache.delete(f'ussd_payment:{reference}')
-                cand_name = pending.get('cand_name', 'your candidate')
-                _send_sms_confirmation(msisdn, cand_name, pending.get('quantity', 1), reference)
-            else:
-                logger.error(f'Nalo callback: vote cast failed for ref={reference}: {result.get("error")}')
-
-        except Exception as e:
-            logger.error(f'Nalo callback: exception casting vote for ref={reference}: {e}')
-        finally:
-            # Always release the lock so future legitimate retries can proceed
-            # (e.g. if cast_vote failed due to a transient error)
-            if not Vote.objects.filter(payment_ref=reference).exists():
-                cache.delete(lock_key)
-
-        return JsonResponse({'status': 'ok'})
-
-    def get(self, request):
-        return JsonResponse({'status': 'ok'})
-
-
-# ── Check Payment Status View ────────────────────────────────────────────────
-@method_decorator(csrf_exempt, name='dispatch')
-class CheckPaymentStatusView(View):
-    """Check if a payment was completed and cast vote manually"""
-    
-    def get(self, request, reference):
-        from apps.payments.models import Payment
-        from apps.voting.models import Vote
-        
-        try:
-            payment = Payment.objects.get(reference=reference)
-            votes_cast = Vote.objects.filter(payment_ref=reference).count()
-            
-            return JsonResponse({
-                'reference': reference,
-                'payment_status': payment.status,
-                'votes_cast': votes_cast,
-                'amount': str(payment.amount),
-                'currency': payment.currency,
-                'created_at': payment.created_at,
-            })
-        except Payment.DoesNotExist:
-            return JsonResponse({'error': 'Payment not found'}, status=404)
-    
-    def post(self, request, reference):
-        """Manually cast vote for a payment"""
-        from apps.payments.models import Payment
-        from apps.voting.models import Vote
-        from apps.events.models import Event
-        from apps.accounts.models import User
-        from apps.voting.services import VoteCaster
-        
-        try:
-            payment = Payment.objects.get(reference=reference)
-        except Payment.DoesNotExist:
-            return JsonResponse({'error': 'Payment not found'}, status=404)
-        
-        if Vote.objects.filter(payment_ref=reference).exists():
-            return JsonResponse({'message': 'Vote already cast'})
-        
-        # This endpoint is unauthenticated, so it must never be able to *confirm*
-        # a payment. It only recovers votes for payments the Nalo callback has
-        # already marked SUCCESS (e.g. when vote casting failed after the callback).
-        if payment.status != Payment.Status.SUCCESS:
-            return JsonResponse({'error': 'Payment not confirmed'}, status=409)
-
-        user = _get_ussd_user(payment.phone)
-
-        event = payment.event
-        caster = VoteCaster(event=event, voter=user, request=None, ip='127.0.0.1')
-        result = caster.cast_vote(
-            category_id=str(payment.category_id),
-            candidate_ids=[str(payment.candidate_id)],
-            payment_ref=reference,
-            quantity=payment.votes_bought or 1,
-        )
-        
-        if result.get('success'):
-            # Send SMS confirmation
-            cand_name = payment.candidate_name if hasattr(payment, 'candidate_name') else 'your candidate'
-            _send_sms_confirmation(payment.phone, cand_name, payment.votes_bought or 1, reference)
-            return JsonResponse({'message': 'Vote cast successfully'})
-        else:
-            return JsonResponse({'error': result.get('error')}, status=400)
+            return end(uid, msisdn, "Could not start payment.\
