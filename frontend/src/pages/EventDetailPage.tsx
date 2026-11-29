@@ -310,6 +310,9 @@ const EventDetailPage = () => {
     }
   };
 
+  // Opening or leaving a category: always show the top of the page (candidates are right under the header)
+  useEffect(() => { window.scrollTo({ top: 0, behavior: 'auto' }); }, [selectedCategory?.id]);
+
   // Handle browser back button — return to category grid instead of navigating away
   useEffect(() => {
     const onPop = () => { setSelectedCategory(null); };
@@ -788,11 +791,11 @@ const EventDetailPage = () => {
           {/* Back nav */}
           {selectedCategory && !isOrg ? (
             <button onClick={() => { selectCategory(null); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
-              className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground mb-6 transition-colors group">
+              className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-900 bg-white border border-gray-200 shadow-sm hover:bg-gray-50 hover:border-gray-300 rounded-full px-4 py-2 mb-6 transition-colors group">
               <ArrowLeft className="w-4 h-4 group-hover:-translate-x-0.5 transition-transform" /> Back to Categories
             </button>
           ) : (
-            <Link to="/events" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground mb-6 transition-colors group">
+            <Link to="/events" className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-900 bg-white border border-gray-200 shadow-sm hover:bg-gray-50 hover:border-gray-300 rounded-full px-4 py-2 mb-6 transition-colors group">
               <ArrowLeft className="w-4 h-4 group-hover:-translate-x-0.5 transition-transform" /> Back to Events
             </Link>
           )}
