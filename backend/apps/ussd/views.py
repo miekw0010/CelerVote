@@ -38,14 +38,29 @@ def ss(sid, data): cache.set(f'nalo:{sid}', data, timeout=SESSION_TTL)
 def cs(sid):       cache.delete(f'nalo:{sid}')
 
 
-MAX_MSG = 120   # Nalo: MSG is "STRING (120 max.)"
-PAGE_SIZE = 5
+def _max_msg():
+    """Nalo documents MSG as 'STRING (120 max.)'. Raise USSD_MAX_MSG in settings only if Nalo confirms more."""
+    try:
+        return int(getattr(settings, 'USSD_MAX_MSG', 120))
+    except (TypeError, ValueError):
+        return 120
+
+
+MAX_LIST_ITEMS = 8      # menu keys 1-8 (0 = More)
+MAX_LIST_SOURCE = 40    # how many rows a list loads (paged through with 0. More)
 
 
 def _t(text, n):
     """Truncate a dynamic name so menus stay inside Nalo's 120-char limit."""
     text = str(text or '').replace('\n', ' ').strip()
     return text if len(text) <= n else text[:n - 1].rstrip() + '.'
+
+
+def _plain(text, n):
+    """Letters, digits and basic punctuation only: free-typed names/titles can break the provider's request."""
+    import re
+    text = re.sub(r"[^A-Za-z0-9 .,'\\-]", ' ', str(text or ''))
+    return re.sub(r'\s+', ' ', text).strip()[:n]
 
 
 def _money(value):
@@ -56,10 +71,58 @@ def _money(value):
 
 
 def _clamp(msg):
-    if len(msg) > MAX_MSG:
-        logger.warning(f'USSD message over {MAX_MSG} chars ({len(msg)}); truncating: {msg!r}')
-        return msg[:MAX_MSG]
+    limit = _max_msg()
+    if len(msg) > limit:
+        logger.warning(f'USSD message over {limit} chars ({len(msg)}); truncating: {msg!r}')
+        return msg[:limit]
     return msg
+
+
+def _shorten(text, n):
+    text = str(text or '').replace('\n', ' ').strip()
+    return text if len(text) <= n else text[:max(n - 1, 1)].rstrip() + '.'
+
+
+def _fmt(template, **values):
+    """
+    Fill {placeholders} with the FULL names. Only if the screen would exceed the
+    message limit is the longest name shortened, and only by as much as needed.
+    """
+    limit = _max_msg()
+    vals = {k: str(v if v is not None else '').replace('\n', ' ').strip() for k, v in values.items()}
+    msg = template.format(**vals)
+    while len(msg) > limit:
+        key = max(vals, key=lambda k: len(vals[k]))
+        cur = vals[key]
+        shorter = _shorten(cur, max(len(cur) - (len(msg) - limit), 6))
+        if len(shorter) >= len(cur):
+            break
+        vals[key] = shorter
+        msg = template.format(**vals)
+    return msg
+
+
+def _paged(header, labels, offset=0, max_items=MAX_LIST_ITEMS):
+    """
+    One menu screen: as many FULL labels as fit in the message limit, then '0. More'
+    if there are further items. Returns (text, shown_count, has_more).
+    A single label too long for the screen on its own is shortened to fit.
+    """
+    limit = _max_msg()
+    more = "\n0. More"
+    lines, i = [], offset
+    while i < len(labels) and len(lines) < max_items:
+        cand = lines + [f"{len(lines) + 1}. {labels[i]}"]
+        text = header + "\n".join(cand) + (more if i + 1 < len(labels) else "")
+        if len(text) > limit:
+            if lines:
+                break
+            room = limit - len(header) - len("1. ") - (len(more) if i + 1 < len(labels) else 0)
+            cand = [f"1. {_shorten(labels[i], max(room, 4))}"]
+        lines = cand
+        i += 1
+    has_more = i < len(labels)
+    return header + "\n".join(lines) + (more if has_more else ""), len(lines), has_more
 
 
 def cont(uid, msisdn, msg):
@@ -154,7 +217,8 @@ def _generate_trans_hash(merchant_id, account_number, amount, reference):
 def _trigger_momo_payment(msisdn, amount, reference, description, account_name, network="MTN", kind='vote'):
     """
     Trigger a MoMo collection prompt on the user's phone via Nalo.
-    Returns True if the request was accepted (payment is pending).
+    Returns Nalo's order_id (str) if the request was accepted and the payment is
+    pending, True if accepted without an order_id, or False on failure.
     """
     token = _get_nalo_token()
     if not token:
@@ -223,8 +287,10 @@ def _trigger_momo_payment(msisdn, amount, reference, description, account_name, 
         if resp.status_code in (200, 201, 202):
             data = resp.json()
             if data.get('success'):
-                logger.info(f'Nalo payment initiated: {reference}')
-                return True
+                order_id = (data.get('data') or {}).get('order_id') or ''
+                logger.info(f'Nalo payment initiated: {reference} order_id={order_id}')
+                # Truthy either way; the string is Nalo's order_id (callbacks carry it, not our reference)
+                return order_id or True
             else:
                 logger.warning(f'Nalo collection failed: {data.get("code")} - {data.get("error")}')
                 return False
@@ -367,21 +433,29 @@ class USSDView(View):
             ss(session_id, {'level': 'home', 'network': network})
             return cont(uid, msisdn,
                 "Welcome to CelerVote\n"
-                "1. Browse & Vote\n"
-                "2. Quick Vote (enter code)\n"
-                "3. Buy Tickets"
+                "1. Quick Vote\n"
+                "2. Browse and Vote\n"
+                "3. Buy Tickets\n"
+                "4. Contact CelerVote"
             )
 
         level = state.get('level')
 
         if level == 'home':
             if userdata == '1':
-                return self._show_events(uid, msisdn, session_id, state)
-            elif userdata == '2':
                 ss(session_id, {'level': 'quick_code', 'network': network})
                 return cont(uid, msisdn, "Enter the 6-character\ncandidate code:")
+            elif userdata == '2':
+                return self._show_events(uid, msisdn, session_id, state)
             elif userdata == '3':
-                return self._tk_show_events(uid, msisdn, session_id, {'network': network}, page=0)
+                return self._tk_show_events(uid, msisdn, session_id, {'network': network})
+            elif userdata == '4':
+                cs(session_id)
+                return end(uid, msisdn,
+                    "CelerVote Support\n"
+                    f"WhatsApp: {getattr(settings, 'USSD_CONTACT_PHONE', '+233501802950')}\n"
+                    f"{getattr(settings, 'USSD_CONTACT_EMAIL', 'celervote@gmail.com')}\n"
+                    "celervote.com")
             return end(uid, msisdn, "Invalid choice. Dial again.")
 
         if level and level.startswith('tk_'):
@@ -446,22 +520,15 @@ class USSDView(View):
         if event.is_paid:
             state['level'] = 'quick_qty'
             ss(session_id, state)
-            return cont(uid, msisdn,
-                f"{_t(candidate.name, 22)}\n"
-                f"{_t(event.title, 22)}\n"
-                f"GHS {event.price_per_vote}/vote\n"
-                f"Enter number of votes:"
-            )
+            return cont(uid, msisdn, _fmt(
+                "{c}\n{e}\nGHS {p}/vote\nEnter number of votes:",
+                c=candidate.name, e=event.title, p=event.price_per_vote))
         else:
             state['level'] = 'quick_confirm'
             ss(session_id, state)
-            return cont(uid, msisdn,
-                f"Confirm vote:\n"
-                f"{_t(candidate.name, 24)}\n"
-                f"{_t(category.name, 24)}\n"
-                f"1. Confirm\n"
-                f"2. Cancel"
-            )
+            return cont(uid, msisdn, _fmt(
+                "Confirm vote:\n{c}\n{k}\n1. Confirm\n2. Cancel",
+                c=candidate.name, k=category.name))
 
     def _handle_quick_qty(self, uid, msisdn, session_id, state, userdata, network):
         return self._handle_qty_input(uid, msisdn, session_id, state, userdata, network, next_level='quick_confirm')
@@ -474,106 +541,98 @@ class USSDView(View):
             return end(uid, msisdn, "Invalid input. Dial again.")
         return self._cast_or_pay(uid, msisdn, session_id, state, phone, network)
 
+    def _show_page(self, uid, msisdn, session_id, state, level, header, ids, labels, offset):
+        """Show one page of a list. The whole list lives in the session so '0. More' can continue it."""
+        text, shown, _more = _paged(header, labels, offset)
+        state.update({'level': level, 'pg': {
+            'level': level, 'header': header, 'ids': ids, 'labels': labels,
+            'offset': offset, 'shown': shown,
+        }})
+        ss(session_id, state)
+        return cont(uid, msisdn, text)
+
+    def _pg_choice(self, state, userdata):
+        """-> ('more', None) | ('pick', id) | ('bad', None) for the list currently on screen."""
+        pg = state.get('pg') or {}
+        offset, shown = pg.get('offset', 0), pg.get('shown', 0)
+        if userdata == '0':
+            return ('more', None) if offset + shown < len(pg.get('ids', [])) else ('bad', None)
+        if userdata.isdigit() and 1 <= int(userdata) <= shown:
+            return 'pick', pg['ids'][offset + int(userdata) - 1]
+        return 'bad', None
+
+    def _pg_more(self, uid, msisdn, session_id, state):
+        pg = state['pg']
+        return self._show_page(uid, msisdn, session_id, state, pg['level'], pg['header'],
+                               pg['ids'], pg['labels'], pg['offset'] + pg['shown'])
+
     def _show_events(self, uid, msisdn, session_id, state):
         from apps.events.models import Event
-        events = list(Event.objects.filter(status='active').order_by('-created_at')[:4])
+        events = list(Event.objects.filter(status='active').order_by('-created_at')[:MAX_LIST_SOURCE])
         if not events:
             return end(uid, msisdn, "No active events right now.\nTry again later.")
-
-        msg  = "Select event:\n"
-        emap = {}
-        for i, e in enumerate(events, 1):
-            paid_tag = "*" if e.is_paid else ""     # * = paid
-            msg += f"{i}. {_t(e.title, 22)}{paid_tag}\n"
-            emap[str(i)] = str(e.id)
-
-        state.update({'level': 'events', 'emap': emap})
-        ss(session_id, state)
-        return cont(uid, msisdn, msg.strip())
+        ids    = [str(e.id) for e in events]
+        labels = [f"{e.title}{'*' if e.is_paid else ''}" for e in events]      # * = paid
+        return self._show_page(uid, msisdn, session_id, state, 'events', "Select event:\n", ids, labels, 0)
 
     def _handle_event_choice(self, uid, msisdn, session_id, state, userdata, network):
-        emap = state.get('emap', {})
-        if userdata not in emap:
+        action, event_id = self._pg_choice(state, userdata)
+        if action == 'more':
+            return self._pg_more(uid, msisdn, session_id, state)
+        if action != 'pick':
             return end(uid, msisdn, "Invalid choice. Dial again.")
 
         from apps.events.models import Event, Category
         try:
-            event = Event.objects.get(id=emap[userdata])
+            event = Event.objects.get(id=event_id)
         except Event.DoesNotExist:
             return end(uid, msisdn, "Event not found.")
 
-        cats = list(Category.objects.filter(event=event, is_active=True)[:PAGE_SIZE])
+        cats = list(Category.objects.filter(event=event, is_active=True)[:MAX_LIST_SOURCE])
         if not cats:
             return end(uid, msisdn, "No categories available.")
 
-        msg  = "Select category:\n"
-        cmap = {}
-        for i, c in enumerate(cats, 1):
-            msg += f"{i}. {_t(c.name, 20)}\n"
-            cmap[str(i)] = str(c.id)
-
         state.update({
-            'level':      'categories',
             'event_id':   str(event.id),
             'event_name': event.title,
             'is_paid':    event.is_paid,
             'price':      str(event.price_per_vote) if event.is_paid else '0',
-            'cmap':       cmap,
             'network':    network,
         })
-        ss(session_id, state)
-        return cont(uid, msisdn, msg.strip())
+        return self._show_page(uid, msisdn, session_id, state, 'categories', "Select category:\n",
+                               [str(c.id) for c in cats], [c.name for c in cats], 0)
 
     def _handle_category_choice(self, uid, msisdn, session_id, state, userdata, network):
-        cmap = state.get('cmap', {})
-        if userdata not in cmap:
+        action, cat_id = self._pg_choice(state, userdata)
+        if action == 'more':
+            return self._pg_more(uid, msisdn, session_id, state)
+        if action != 'pick':
             return end(uid, msisdn, "Invalid choice. Dial again.")
 
         from apps.events.models import Category, Candidate
         try:
-            cat = Category.objects.get(id=cmap[userdata])
+            cat = Category.objects.get(id=cat_id)
         except Category.DoesNotExist:
             return end(uid, msisdn, "Category not found.")
 
-        state.update({'cat_id': str(cat.id), 'cat_name': cat.name, 'network': network})
-        return self._show_candidates(uid, msisdn, session_id, state, cat, page=0)
-
-    def _show_candidates(self, uid, msisdn, session_id, state, cat, page):
-        """One page (PAGE_SIZE) of candidates; '0' = next page. Keeps MSG <= 120 chars."""
-        from apps.events.models import Candidate
-        qs = Candidate.objects.filter(category=cat, is_active=True)
-        batch = list(qs[page * PAGE_SIZE: page * PAGE_SIZE + PAGE_SIZE + 1])
-        cands, has_more = batch[:PAGE_SIZE], len(batch) > PAGE_SIZE
+        cands = list(Candidate.objects.filter(category=cat, is_active=True)[:MAX_LIST_SOURCE])
         if not cands:
             return end(uid, msisdn, "No candidates available.")
 
-        msg, candmap = "Select candidate:\n", {}
-        for i, cand in enumerate(cands, 1):
-            msg += f"{i}. {_t(cand.name, 20)}\n"
-            candmap[str(i)] = str(cand.id)
-        if has_more:
-            msg += "0. More"
-
-        state.update({'level': 'candidates', 'candmap': candmap, 'cpage': page, 'cmore': has_more})
-        ss(session_id, state)
-        return cont(uid, msisdn, msg.strip())
+        state.update({'cat_id': str(cat.id), 'cat_name': cat.name, 'network': network})
+        return self._show_page(uid, msisdn, session_id, state, 'candidates', "Select candidate:\n",
+                               [str(c.id) for c in cands], [c.name for c in cands], 0)
 
     def _handle_candidate_choice(self, uid, msisdn, session_id, state, userdata, network):
-        if userdata == '0' and state.get('cmore'):
-            from apps.events.models import Category
-            try:
-                cat = Category.objects.get(id=state.get('cat_id'))
-            except Category.DoesNotExist:
-                return end(uid, msisdn, "Category not found.")
-            return self._show_candidates(uid, msisdn, session_id, state, cat, state.get('cpage', 0) + 1)
-
-        candmap = state.get('candmap', {})
-        if userdata not in candmap:
+        action, cand_id = self._pg_choice(state, userdata)
+        if action == 'more':
+            return self._pg_more(uid, msisdn, session_id, state)
+        if action != 'pick':
             return end(uid, msisdn, "Invalid choice. Dial again.")
 
         from apps.events.models import Candidate
         try:
-            cand = Candidate.objects.get(id=candmap[userdata])
+            cand = Candidate.objects.get(id=cand_id)
         except Candidate.DoesNotExist:
             return end(uid, msisdn, "Candidate not found.")
 
@@ -588,19 +647,13 @@ class USSDView(View):
             state['level'] = 'browse_qty'
             ss(session_id, state)
             price = state.get('price', '0')
-            return cont(uid, msisdn,
-                f"{_t(cand.name, 24)}\n"
-                f"GHS {price}/vote\n"
-                f"Enter number of votes:"
-            )
+            return cont(uid, msisdn, _fmt(
+                "{c}\nGHS {p}/vote\nEnter number of votes:", c=cand.name, p=price))
         else:
             state['level'] = 'confirm'
             ss(session_id, state)
-            return cont(uid, msisdn,
-                f"Confirm vote:\n{_t(cand.name, 24)}\n"
-                f"Code: #{cand.code}\n"
-                f"1. Confirm\n2. Cancel"
-            )
+            return cont(uid, msisdn, _fmt(
+                "Confirm vote:\n{c}\nCode: #{code}\n1. Confirm\n2. Cancel", c=cand.name, code=cand.code))
 
     def _handle_browse_qty(self, uid, msisdn, session_id, state, userdata, network):
         return self._handle_qty_input(uid, msisdn, session_id, state, userdata, network, next_level='confirm')
@@ -633,18 +686,12 @@ class USSDView(View):
         })
         ss(session_id, state)
 
-        return cont(uid, msisdn,
-            f"{_t(cand_name, 22)}\n"
-            f"{qty} vote(s): GHS {total:.2f}\n"
-            f"Pay with MoMo\n"
-            f"1. Confirm & Pay\n"
-            f"2. Cancel"
-        )
+        return cont(uid, msisdn, _fmt(
+            "{c}\n{q} vote(s): GHS {t}\nPay with MoMo\n1. Confirm & Pay\n2. Cancel",
+            c=cand_name, q=qty, t=f"{total:.2f}"))
 
     # ── Ticket sales ──────────────────────────────────────────────────────────
-    TK_EVENTS_PER_PAGE = 4
-    TK_MAX_TIERS       = 4
-    TK_MAX_QTY         = 10
+    TK_MAX_QTY = 10
 
     def _tk_available_events(self):
         """Published, upcoming ticket events that still have a tier on sale."""
@@ -663,35 +710,26 @@ class USSDView(View):
         return out
 
     def _tk_available_tiers(self, event):
-        return [t for t in event.tiers.filter(is_active=True) if not t.is_sold_out][:self.TK_MAX_TIERS]
+        return [t for t in event.tiers.filter(is_active=True) if not t.is_sold_out][:MAX_LIST_SOURCE]
 
-    def _tk_show_events(self, uid, msisdn, session_id, state, page):
+    def _tk_show_events(self, uid, msisdn, session_id, state):
         events = self._tk_available_events()
-        per = self.TK_EVENTS_PER_PAGE
-        chunk, has_more = events[page * per: page * per + per], len(events) > page * per + per
-        if not chunk:
+        if not events:
             cs(session_id)
             return end(uid, msisdn, "No tickets on sale\nright now.")
-
-        msg, emap = "Select event:\n", {}
-        for i, e in enumerate(chunk, 1):
-            msg += f"{i}. {_t(e.title, 14)} {e.event_date.strftime('%d%b')}\n"
-            emap[str(i)] = str(e.id)
-        if has_more:
-            msg += "0. More"
-        state.update({'level': 'tk_events', 'tk_emap': emap, 'tk_page': page, 'tk_more': has_more})
-        ss(session_id, state)
-        return cont(uid, msisdn, msg.strip())
+        ids    = [str(e.id) for e in events]
+        labels = [f"{e.title} {e.event_date.strftime('%d%b')}" for e in events]
+        return self._show_page(uid, msisdn, session_id, state, 'tk_events', "Select event:\n", ids, labels, 0)
 
     def _handle_ticket_level(self, level, uid, msisdn, session_id, state, userdata, network):
         from apps.tickets.models import TicketEvent, TicketTier
         state['network'] = network
 
         if level == 'tk_events':
-            if userdata == '0' and state.get('tk_more'):
-                return self._tk_show_events(uid, msisdn, session_id, state, state.get('tk_page', 0) + 1)
-            event_id = state.get('tk_emap', {}).get(userdata)
-            if not event_id:
+            action, event_id = self._pg_choice(state, userdata)
+            if action == 'more':
+                return self._pg_more(uid, msisdn, session_id, state)
+            if action != 'pick':
                 return end(uid, msisdn, "Invalid choice. Dial again.")
             try:
                 event = TicketEvent.objects.get(id=event_id)
@@ -701,17 +739,16 @@ class USSDView(View):
             if not tiers:
                 cs(session_id)
                 return end(uid, msisdn, "Sold out.")
-            msg, tmap = "Select ticket:\n", {}
-            for i, t in enumerate(tiers, 1):
-                msg += f"{i}. {_t(t.name, 10)} GHS {_money(t.price)}\n"
-                tmap[str(i)] = str(t.id)
-            state.update({'level': 'tk_tiers', 'tk_event_id': str(event.id), 'tk_tmap': tmap})
-            ss(session_id, state)
-            return cont(uid, msisdn, msg.strip())
+            state['tk_event_id'] = str(event.id)
+            return self._show_page(uid, msisdn, session_id, state, 'tk_tiers', "Select ticket:\n",
+                                   [str(t.id) for t in tiers],
+                                   [f"{t.name} GHS {_money(t.price)}" for t in tiers], 0)
 
         if level == 'tk_tiers':
-            tier_id = state.get('tk_tmap', {}).get(userdata)
-            if not tier_id:
+            action, tier_id = self._pg_choice(state, userdata)
+            if action == 'more':
+                return self._pg_more(uid, msisdn, session_id, state)
+            if action != 'pick':
                 return end(uid, msisdn, "Invalid choice. Dial again.")
             try:
                 tier = TicketTier.objects.select_related('event').get(id=tier_id)
@@ -724,11 +761,9 @@ class USSDView(View):
             max_qty = min(self.TK_MAX_QTY, remaining)
             state.update({'level': 'tk_qty', 'tk_tier_id': str(tier.id), 'tk_max_qty': max_qty})
             ss(session_id, state)
-            return cont(uid, msisdn,
-                f"{_t(tier.name, 20)} GHS {_money(tier.price)}\n"
-                f"{remaining} left\n"
-                f"How many tickets?\n(1-{max_qty})"
-            )
+            return cont(uid, msisdn, _fmt(
+                "{n} GHS {p}\n{r} left\nHow many tickets?\n(1-{m})",
+                n=tier.name, p=_money(tier.price), r=remaining, m=max_qty))
 
         if level == 'tk_qty':
             max_qty = int(state.get('tk_max_qty', 1))
@@ -756,13 +791,9 @@ class USSDView(View):
             fee, total = calculate_fee(base), total_with_fee(base)
             state.update({'level': 'tk_confirm', 'tk_name': name})
             ss(session_id, state)
-            return cont(uid, msisdn,
-                f"{qty}x {_t(tier.name, 12)}\n"
-                f"Price GHS {_money(base)}\n"
-                f"Fee GHS {_money(fee)}\n"
-                f"Total GHS {_money(total)}\n"
-                f"1. Pay  2. Cancel"
-            )
+            return cont(uid, msisdn, _fmt(
+                "{q}x {n}\nPrice GHS {b}\nFee GHS {f}\nTotal GHS {t}\n1. Pay  2. Cancel",
+                q=qty, n=tier.name, b=_money(base), f=_money(fee), t=_money(total)))
 
         if level == 'tk_confirm':
             if userdata == '2':
@@ -795,8 +826,8 @@ class USSDView(View):
             msisdn=msisdn,
             amount=total,
             reference=ref,
-            description=f"CelerVote: {ticket.quantity} x {ticket.tier.name} ticket(s)"[:100],
-            account_name=state.get('tk_name') or 'CelerVote User',
+            description=_plain(f"CelerVote: {ticket.quantity} ticket(s) for {ticket.tier.event.title}", 100),
+            account_name=_plain(state.get('tk_name'), 40) or 'CelerVote User',
             network=network,
             kind='ticket',
         )
@@ -804,6 +835,9 @@ class USSDView(View):
             ticket.status = 'cancelled'
             ticket.save(update_fields=['status'])
             return end(uid, msisdn, "Payment initiation failed.\nPlease try again.")
+        if ok is not True:
+            ticket.notifications_sent = {**(ticket.notifications_sent or {}), 'nalo_order_id': ok}
+            ticket.save(update_fields=['notifications_sent'])
 
         return end(uid, msisdn,
             f"Payment request sent.\n"
@@ -877,6 +911,13 @@ class USSDView(View):
 
         cs(session_id)
 
+        if ok and ok is not True:
+            try:
+                from apps.payments.models import Payment
+                Payment.objects.filter(reference=ref).update(paystack_data={'nalo_order_id': ok})
+            except Exception:
+                logger.exception(f'Could not store Nalo order id for {ref}')
+
         if ok:
             return end(uid, msisdn,
                 f"Payment request sent.\n"
@@ -920,7 +961,7 @@ class USSDView(View):
         cand_name = state.get('cand_name', 'Candidate')
 
         if result.get('success'):
-            return end(uid, msisdn, f"Vote recorded!\n{_t(cand_name, 24)}\nThank you for voting\non CelerVote!")
+            return end(uid, msisdn, _fmt("Vote recorded!\n{c}\nThank you for voting\non CelerVote!", c=cand_name))
         else:
             err = result.get('error', '')
             if 'already' in err.lower():
@@ -928,54 +969,118 @@ class USSDView(View):
             return end(uid, msisdn, f"Vote failed.\n{err}\nTry again.")
 
 
-def _ussd_ticket_callback(reference, status, body, success_states, failed_states):
+def _callback_fields(body):
     """
-    Nalo MoMo callback for a USSD *ticket* order (reference TKT-...).
+    Nalo's collection callback is {order_id, status, amount, charges, transaction_fee,
+    extra_data?}. It does NOT carry our reference, so we find the payment by Nalo's
+    order_id (stored when the prompt was sent) and fall back to the reference we put
+    in extra_data.
+    """
+    extra = body.get('extra_data')
+    extra = extra if isinstance(extra, dict) else {}
+    ref = (body.get('reference') or extra.get('vote_reference') or extra.get('reference')
+           or body.get('ref') or body.get('externalRef') or '')
+    return str(body.get('order_id') or ''), str(ref)
 
-    Only orders created by the USSD flow (notifications_sent.source == 'ussd') may be
-    settled here, so this endpoint can never confirm a web-checkout order.
+
+def _find_ussd_record(nalo_order_id, ref_hint):
+    """-> ('ticket', Ticket) | ('vote', Payment) | (None, None)"""
+    from apps.tickets.models import Ticket
+    from apps.payments.models import Payment
+
+    if nalo_order_id:
+        t = Ticket.objects.select_related('tier').filter(notifications_sent__nalo_order_id=nalo_order_id).first()
+        if t:
+            return 'ticket', t
+        p = Payment.objects.filter(paystack_data__nalo_order_id=nalo_order_id).first()
+        if p:
+            return 'vote', p
+
+    if ref_hint:
+        if ref_hint.startswith('TKT-'):
+            rec = Ticket.objects.select_related('tier').filter(paystack_ref=ref_hint).first()
+            stored = ((rec.notifications_sent or {}).get('nalo_order_id') if rec else None)
+            kind = 'ticket'
+        else:
+            rec = Payment.objects.filter(reference=ref_hint).first()
+            stored = ((rec.paystack_data or {}).get('nalo_order_id') if rec else None)
+            kind = 'vote'
+        if rec and not (stored and nalo_order_id and stored != nalo_order_id):
+            return kind, rec
+    return None, None
+
+
+def _nalo_confirm(order_id, min_amount):
+    """
+    Ask Nalo (collection-status API) what really happened, instead of trusting the
+    callback body, which anyone could POST.
+    Returns 'completed' | 'underpaid' | 'failed' | 'pending' | 'error'.
     """
     from decimal import Decimal, InvalidOperation
-    from apps.tickets.models import Ticket
+    from apps.payments.models import NaloCheckoutService
+
+    if not order_id:
+        return 'error'
+    result = NaloCheckoutService().check_status(order_id)
+    if not result.get('success'):
+        return 'error'
+    state = str(result.get('status') or '').upper()
+    if state == 'COMPLETED':
+        try:
+            paid = Decimal(str(result.get('amount')))
+        except (InvalidOperation, ValueError, TypeError):
+            return 'error'
+        return 'completed' if paid >= Decimal(str(min_amount)) else 'underpaid'
+    if state in ('FAILED', 'CANCELLED', 'CANCELED', 'EXPIRED'):
+        return 'failed'
+    return 'pending'
+
+
+def _verdict_response(verdict, ref):
+    """HTTP answer for a non-'completed' verdict. 503 makes Nalo retry later."""
+    if verdict == 'error':
+        logger.error(f'Nalo callback: could not verify ref={ref} with Nalo; asking for retry')
+        return JsonResponse({'status': 'error', 'message': 'could not verify'}, status=503)
+    logger.warning(f'Nalo callback: Nalo says {verdict!r} for ref={ref}; nothing issued')
+    return JsonResponse({'status': 'noted', 'message': verdict})
+
+
+SUCCESS_STATES = {'success', 'successful', 'completed', 'paid', 'approved', 'true', '1'}
+FAILED_STATES  = {'failed', 'failure', 'cancelled', 'canceled', 'declined',
+                  'rejected', 'expired', 'error', 'false', '0'}
+
+
+def _ussd_ticket_callback(order, nalo_order_id, status, body):
+    """Settle a USSD *ticket* order (only orders tagged source=ussd can be settled here)."""
+    from apps.payments.models import total_with_fee
     from apps.tickets.services import verify_ticket_payment
 
-    try:
-        order = Ticket.objects.select_related('tier').get(paystack_ref=reference)
-    except Ticket.DoesNotExist:
-        logger.error(f'Nalo ticket callback: unknown ref={reference}')
-        return JsonResponse({'status': 'error', 'message': 'reference not found'}, status=404)
-
-    if (order.notifications_sent or {}).get('source') != 'ussd':
+    reference = order.paystack_ref
+    meta = order.notifications_sent or {}
+    if meta.get('source') != 'ussd':
         logger.warning(f'Nalo ticket callback: ref={reference} is not a USSD order; ignoring')
         return JsonResponse({'status': 'noted'})
 
     if order.status == 'paid':
         return JsonResponse({'status': 'ok', 'message': 'already issued'})
 
-    if status in failed_states:
+    if status in FAILED_STATES:
         if order.status == 'pending':
             order.status = 'cancelled'
             order.save(update_fields=['status'])
         logger.warning(f'Nalo ticket callback: payment failed ref={reference} status={status}')
         return JsonResponse({'status': 'noted'})
 
-    if status not in success_states:
+    if status not in SUCCESS_STATES:
         logger.info(f'Nalo ticket callback: interim status={status!r} ref={reference}; no action')
         return JsonResponse({'status': 'noted'})
 
-    # If Nalo reports an amount, it must at least cover the ticket price.
-    # (The service fee is excluded so a net-of-fee amount does not reject real payments.)
-    if body.get('amount') not in (None, ''):
-        try:
-            paid, base = Decimal(str(body['amount'])), order.tier.price * order.quantity
-            if paid < base:
-                logger.error(f'Nalo ticket callback: amount mismatch ref={reference} paid={paid} base={base}')
-                return JsonResponse({'status': 'noted', 'message': 'amount mismatch'})
-        except (InvalidOperation, ValueError):
-            logger.warning(f'Nalo ticket callback: unreadable amount {body.get("amount")!r} ref={reference}')
+    expected = total_with_fee(order.tier.price * order.quantity)      # what we charged
+    verdict = _nalo_confirm(meta.get('nalo_order_id') or nalo_order_id, expected)
+    if verdict != 'completed':
+        return _verdict_response(verdict, reference)
 
-    if order.status == 'cancelled':
-        # e.g. an earlier FAILED notification followed by a COMPLETED one
+    if order.status == 'cancelled':        # an earlier FAILED, then the customer approved late
         order.status = 'pending'
         order.save(update_fields=['status'])
 
@@ -983,12 +1088,94 @@ def _ussd_ticket_callback(reference, status, body, success_states, failed_states
         tickets, result = verify_ticket_payment(reference, webhook_payload=body, confirmed=True)
     except Exception:
         logger.exception(f'Nalo ticket callback: fulfilment crashed ref={reference}')
-        return JsonResponse({'status': 'error'}, status=500)   # let Nalo retry
+        return JsonResponse({'status': 'error'}, status=500)
 
     if tickets:
         logger.info(f'Nalo ticket callback: {len(tickets)} ticket(s) issued ref={reference} ({result})')
     else:
         logger.error(f'Nalo ticket callback: not issued ref={reference}: {result}')
+    return JsonResponse({'status': 'ok'})
+
+
+def _ussd_vote_callback(payment, nalo_order_id, status, body):
+    """Settle a USSD *vote* payment."""
+    from apps.payments.models import Payment as PaymentModel
+    from apps.voting.models import Vote
+
+    reference = payment.reference
+    data = dict(payment.paystack_data or {})
+
+    if status in FAILED_STATES:
+        logger.warning(f'Nalo callback: payment failed for ref={reference}, status={status}')
+        # Only a still-pending payment may be marked failed; never downgrade a success.
+        PaymentModel.objects.filter(pk=payment.pk, status=PaymentModel.Status.PENDING).update(
+            status=PaymentModel.Status.FAILED, paystack_data={**data, 'callback': body})
+        return JsonResponse({'status': 'noted'})
+
+    if status not in SUCCESS_STATES:
+        logger.info(f'Nalo callback: interim status={status!r} for ref={reference}; no action')
+        return JsonResponse({'status': 'noted'})
+
+    # Never trust the callback body: confirm with Nalo that this order was really paid.
+    verdict = _nalo_confirm(data.get('nalo_order_id') or nalo_order_id, payment.amount)
+    if verdict != 'completed':
+        return _verdict_response(verdict, reference)
+
+    pending = cache.get(f'ussd_payment:{reference}') or {
+        'reference': reference,
+        'event_id':  str(payment.event_id),
+        'cat_id':    str(payment.category_id),
+        'cand_id':   str(payment.candidate_id),
+        'quantity':  payment.votes_bought or 1,
+        'msisdn':    payment.phone or '',
+        'cand_name': '',
+        'network':   'MTN',
+    }
+
+    PaymentModel.objects.filter(pk=payment.pk).update(
+        status=PaymentModel.Status.SUCCESS, paystack_data={**data, 'callback': body})
+
+    # Nalo sometimes fires the callback twice within milliseconds. Without a mutex both
+    # calls see Vote.exists()=False and cast N votes each (2xN). First caller wins.
+    lock_key = f'nalo_cast_lock:{reference}'
+    if not cache.add(lock_key, '1', timeout=60):
+        logger.warning(f'Nalo callback: duplicate callback blocked by lock for ref={reference}')
+        return JsonResponse({'status': 'ok', 'message': 'duplicate blocked'})
+
+    if Vote.objects.filter(payment_ref=reference).exists():
+        logger.info(f'Nalo callback: vote already cast for ref={reference}')
+        cache.delete(f'ussd_payment:{reference}')
+        cache.delete(lock_key)
+        return JsonResponse({'status': 'ok', 'message': 'already cast'})
+
+    try:
+        from apps.events.models import Event
+        from apps.voting.services import VoteCaster
+
+        event  = Event.objects.get(id=pending['event_id'])
+        msisdn = pending.get('msisdn', '')
+        user   = _get_ussd_user(msisdn) if _clean_phone(msisdn) else None
+
+        result = VoteCaster(event=event, voter=user, request=None, ip='127.0.0.1').cast_vote(
+            category_id=str(pending['cat_id']),
+            candidate_ids=[str(pending['cand_id'])],
+            payment_ref=reference,
+            quantity=int(pending.get('quantity', 1)),
+        )
+        if result.get('success'):
+            logger.info(f'Nalo callback: vote cast successfully for ref={reference}')
+            cache.delete(f'ussd_payment:{reference}')
+            _send_sms_confirmation(msisdn, pending.get('cand_name', 'your candidate'),
+                                   pending.get('quantity', 1), reference)
+        else:
+            logger.error(f'Nalo callback: vote cast failed for ref={reference}: {result.get("error")}')
+    except Exception:
+        logger.exception(f'Nalo callback: exception casting vote for ref={reference}')
+    finally:
+        # Release the lock if nothing was cast so a legitimate retry can proceed.
+        if not Vote.objects.filter(payment_ref=reference).exists():
+            cache.delete(lock_key)
+
     return JsonResponse({'status': 'ok'})
 
 
@@ -999,188 +1186,112 @@ class NaloPaymentCallbackView(View):
     def post(self, request):
         try:
             body = json.loads(request.body)
+            if not isinstance(body, dict):
+                raise ValueError('not an object')
         except Exception:
             body = request.POST.dict()
 
         logger.info(f'Nalo callback received: {body}')
 
-        reference = body.get('reference') or body.get('ref') or body.get('externalRef') or body.get('order_id', '')
+        nalo_order_id, ref_hint = _callback_fields(body)
         status = str(body.get('status', '')).lower()
 
-        # Nalo sends COMPLETED / PENDING / FAILED (see NaloCheckoutWebhookView).
-        # PENDING is an interim notification, NOT a failure: previously anything
-        # that wasn't a success word was written to the DB as a permanent FAILED.
-        success_states = {'success', 'successful', 'completed', 'paid', 'approved', 'true', '1'}
-        failed_states  = {'failed', 'failure', 'cancelled', 'canceled', 'declined',
-                          'rejected', 'expired', 'error', 'false', '0'}
+        kind, record = _find_ussd_record(nalo_order_id, ref_hint)
+        if not record:
+            logger.error(f'Nalo callback: no payment found (order_id={nalo_order_id!r}, ref={ref_hint!r})')
+            return JsonResponse({'status': 'error', 'message': 'reference not found'}, status=404)
 
-        if str(reference).startswith('TKT-'):
-            return _ussd_ticket_callback(reference, status, body, success_states, failed_states)
-
-        if status not in success_states:
-            if status in failed_states:
-                logger.warning(f'Nalo callback: payment failed for ref={reference}, status={status}')
-                try:
-                    from apps.payments.models import Payment
-                    # Only a still-pending payment may be marked failed; never
-                    # downgrade a payment that already succeeded.
-                    Payment.objects.filter(
-                        reference=reference, status=Payment.Status.PENDING
-                    ).update(status=Payment.Status.FAILED, paystack_data=body)
-                except Exception:
-                    logger.exception('Nalo callback: could not mark payment failed')
-            else:
-                logger.info(f'Nalo callback: interim status={status!r} for ref={reference}; no action')
-            return JsonResponse({'status': 'noted'})
-
-        pending = cache.get(f'ussd_payment:{reference}')
-        if not pending:
-            try:
-                from apps.payments.models import Payment as PaymentModel
-                pay_obj = PaymentModel.objects.get(reference=reference)
-                pending = {
-                    'reference': reference,
-                    'event_id':  str(pay_obj.event_id),
-                    'cat_id':    str(pay_obj.category_id),
-                    'cand_id':   str(pay_obj.candidate_id),
-                    'quantity':  pay_obj.votes_bought or 1,
-                    'msisdn':    pay_obj.phone or '',
-                    'cand_name': '',
-                    'network':   'MTN',
-                }
-            except Exception as e:
-                logger.error(f'Nalo callback: no pending payment found for ref={reference}: {e}')
-                return JsonResponse({'status': 'error', 'message': 'reference not found'}, status=404)
-
-        try:
-            from apps.payments.models import Payment as PaymentModel
-            PaymentModel.objects.filter(reference=reference).update(
-                status=PaymentModel.Status.SUCCESS,
-                paystack_data=body,
-            )
-        except Exception as e:
-            logger.warning(f'Nalo callback: payment status update failed: {e}')
-
-        from apps.voting.models import Vote
-
-        # ── RACE CONDITION FIX ────────────────────────────────────────────
-        # Nalo sometimes fires the callback twice within milliseconds.
-        # Without a mutex, both calls read Vote.exists()=False simultaneously,
-        # both proceed to cast_vote(qty=N), and you get 2×N votes.
-        # We use a cache lock: first caller sets it and proceeds,
-        # second caller finds it set and exits immediately.
-        lock_key = f'nalo_cast_lock:{reference}'
-        lock_acquired = cache.add(lock_key, '1', timeout=60)  # atomic set-if-not-exists
-        if not lock_acquired:
-            logger.warning(f'Nalo callback: duplicate callback blocked by lock for ref={reference}')
-            return JsonResponse({'status': 'ok', 'message': 'duplicate blocked'})
-
-        if Vote.objects.filter(payment_ref=reference).exists():
-            logger.info(f'Nalo callback: vote already cast for ref={reference}')
-            cache.delete(f'ussd_payment:{reference}')
-            cache.delete(lock_key)
-            return JsonResponse({'status': 'ok', 'message': 'already cast'})
-
-        try:
-            from apps.events.models import Event
-            from apps.voting.services import VoteCaster
-
-            event = Event.objects.get(id=pending['event_id'])
-            msisdn = pending.get('msisdn', '')
-
-            user = _get_ussd_user(msisdn) if _clean_phone(msisdn) else None
-
-            caster = VoteCaster(event=event, voter=user, request=None, ip='127.0.0.1')
-            result = caster.cast_vote(
-                category_id=str(pending['cat_id']),
-                candidate_ids=[str(pending['cand_id'])],
-                payment_ref=reference,
-                quantity=int(pending.get('quantity', 1)),
-            )
-
-            if result.get('success'):
-                logger.info(f'Nalo callback: vote cast successfully for ref={reference}')
-                cache.delete(f'ussd_payment:{reference}')
-                cand_name = pending.get('cand_name', 'your candidate')
-                _send_sms_confirmation(msisdn, cand_name, pending.get('quantity', 1), reference)
-            else:
-                logger.error(f'Nalo callback: vote cast failed for ref={reference}: {result.get("error")}')
-
-        except Exception as e:
-            logger.error(f'Nalo callback: exception casting vote for ref={reference}: {e}')
-        finally:
-            # Always release the lock so future legitimate retries can proceed
-            # (e.g. if cast_vote failed due to a transient error)
-            if not Vote.objects.filter(payment_ref=reference).exists():
-                cache.delete(lock_key)
-
-        return JsonResponse({'status': 'ok'})
+        if kind == 'ticket':
+            return _ussd_ticket_callback(record, nalo_order_id, status, body)
+        return _ussd_vote_callback(record, nalo_order_id, status, body)
 
     def get(self, request):
         return JsonResponse({'status': 'ok'})
 
 
-# ── Check Payment Status View ────────────────────────────────────────────────
+# ── Check / recover a USSD payment ───────────────────────────────────────────
 @method_decorator(csrf_exempt, name='dispatch')
 class CheckPaymentStatusView(View):
-    """Check if a payment was completed and cast vote manually"""
-    
+    """
+    GET  -> status of a USSD payment.
+    POST -> recovery: ask Nalo whether the payment really completed and, if so,
+            issue the votes/tickets that the callback missed. It can never confirm
+            a payment on its own say-so.
+    """
+
     def get(self, request, reference):
         from apps.payments.models import Payment
         from apps.voting.models import Vote
-        
+        from apps.tickets.models import Ticket
+
+        if reference.startswith('TKT-'):
+            t = Ticket.objects.filter(paystack_ref=reference).first()
+            if not t:
+                return JsonResponse({'error': 'Payment not found'}, status=404)
+            issued = Ticket.objects.filter(paystack_ref__startswith=reference, status='paid').count()
+            return JsonResponse({'reference': reference, 'order_status': t.status, 'tickets_issued': issued})
+
         try:
             payment = Payment.objects.get(reference=reference)
-            votes_cast = Vote.objects.filter(payment_ref=reference).count()
-            
-            return JsonResponse({
-                'reference': reference,
-                'payment_status': payment.status,
-                'votes_cast': votes_cast,
-                'amount': str(payment.amount),
-                'currency': payment.currency,
-                'created_at': payment.created_at,
-            })
         except Payment.DoesNotExist:
             return JsonResponse({'error': 'Payment not found'}, status=404)
-    
+        return JsonResponse({
+            'reference': reference,
+            'payment_status': payment.status,
+            'votes_cast': Vote.objects.filter(payment_ref=reference).count(),
+            'amount': str(payment.amount),
+            'currency': payment.currency,
+            'created_at': payment.created_at,
+        })
+
     def post(self, request, reference):
-        """Manually cast vote for a payment"""
-        from apps.payments.models import Payment
-        from apps.voting.models import Vote
-        from apps.events.models import Event
-        from apps.accounts.models import User
-        from apps.voting.services import VoteCaster
-        
+        from apps.payments.models import Payment, total_with_fee
+        from apps.tickets.models import Ticket
+        from apps.tickets.services import verify_ticket_payment
+
+        if reference.startswith('TKT-'):
+            order = Ticket.objects.select_related('tier').filter(paystack_ref=reference).first()
+            if not order:
+                return JsonResponse({'error': 'Payment not found'}, status=404)
+            meta = order.notifications_sent or {}
+            if meta.get('source') != 'ussd':
+                return JsonResponse({'error': 'Not a USSD order'}, status=400)
+            if order.status == 'paid':
+                return JsonResponse({'message': 'Tickets already issued'})
+            verdict = _nalo_confirm(meta.get('nalo_order_id'), total_with_fee(order.tier.price * order.quantity))
+            if verdict != 'completed':
+                return JsonResponse({'error': f'Payment not confirmed ({verdict})'}, status=409)
+            if order.status == 'cancelled':
+                order.status = 'pending'
+                order.save(update_fields=['status'])
+            tickets, result = verify_ticket_payment(reference, confirmed=True)
+            return JsonResponse({'message': f'{len(tickets or [])} ticket(s) issued', 'result': result})
+
         try:
             payment = Payment.objects.get(reference=reference)
         except Payment.DoesNotExist:
             return JsonResponse({'error': 'Payment not found'}, status=404)
-        
+
+        from apps.voting.models import Vote
         if Vote.objects.filter(payment_ref=reference).exists():
             return JsonResponse({'message': 'Vote already cast'})
-        
-        # This endpoint is unauthenticated, so it must never be able to *confirm*
-        # a payment. It only recovers votes for payments the Nalo callback has
-        # already marked SUCCESS (e.g. when vote casting failed after the callback).
+
         if payment.status != Payment.Status.SUCCESS:
-            return JsonResponse({'error': 'Payment not confirmed'}, status=409)
+            oid = (payment.paystack_data or {}).get('nalo_order_id')
+            verdict = _nalo_confirm(oid, payment.amount)
+            if verdict != 'completed':
+                return JsonResponse({'error': f'Payment not confirmed ({verdict})'}, status=409)
+            Payment.objects.filter(pk=payment.pk).update(status=Payment.Status.SUCCESS)
 
-        user = _get_ussd_user(payment.phone)
-
-        event = payment.event
-        caster = VoteCaster(event=event, voter=user, request=None, ip='127.0.0.1')
-        result = caster.cast_vote(
+        from apps.voting.services import VoteCaster
+        user   = _get_ussd_user(payment.phone)
+        result = VoteCaster(event=payment.event, voter=user, request=None, ip='127.0.0.1').cast_vote(
             category_id=str(payment.category_id),
             candidate_ids=[str(payment.candidate_id)],
             payment_ref=reference,
             quantity=payment.votes_bought or 1,
         )
-        
         if result.get('success'):
-            # Send SMS confirmation
-            cand_name = payment.candidate_name if hasattr(payment, 'candidate_name') else 'your candidate'
-            _send_sms_confirmation(payment.phone, cand_name, payment.votes_bought or 1, reference)
+            _send_sms_confirmation(payment.phone, 'your candidate', payment.votes_bought or 1, reference)
             return JsonResponse({'message': 'Vote cast successfully'})
-        else:
-            return JsonResponse({'error': result.get('error')}, status=400)
+        return JsonResponse({'error': result.get('error')}, status=400)
