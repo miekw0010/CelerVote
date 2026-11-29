@@ -380,6 +380,29 @@ class USSDTests(TestCase):
         self.assertEqual(pay.status, Payment.Status.PENDING)
         self.assertEqual(Vote.objects.count(), 0)
 
+    def test_vote_charge_includes_3_percent_service_fee(self):
+        sent = []
+
+        def capture(url, **kwargs):
+            sent.append(kwargs.get('json'))
+            return _fake_nalo_post(url, **kwargs)
+
+        screen = self.run_steps('f', ['', '1', self.paid_cand.code, '3'])
+        self.assertIn('GHS 3.09', screen['MSG'])                        # 3 x 1.00 + 3%
+        with mock.patch('apps.ussd.views._requests.post', side_effect=capture):
+            out = self.dial('f', '1', '233241234567')
+        self.assertIn('GHS 3.09', out['MSG'])
+        coll = [p for p in sent if p and p.get('service_name') == 'MOMO_TRANSACTION'][-1]
+        self.assertEqual(coll['amount'], 3.09)
+        pay = Payment.objects.get(reference=coll['reference'])
+        self.assertEqual(float(pay.amount), 3.0)                        # organiser revenue stays the base
+        self.remote = {'success': True, 'status': 'COMPLETED', 'amount': 3.0}   # base only = underpaid
+        self.callback({'reference': pay.reference, 'status': 'COMPLETED'})
+        self.assertEqual(Vote.objects.count(), 0)
+        self.remote = {'success': True, 'status': 'COMPLETED', 'amount': 3.09}
+        self.callback({'reference': pay.reference, 'status': 'COMPLETED'})
+        self.assertEqual(Vote.objects.count(), 3)
+
     def test_underpaid_collection_casts_nothing(self):
         pay = self.start_paid_payment('3')                              # charged GHS 3.00
         self.remote = {'success': True, 'status': 'COMPLETED', 'amount': 0.5}

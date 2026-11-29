@@ -674,21 +674,27 @@ class USSDView(View):
         except ValueError:
             return cont(uid, msisdn, "Invalid number.\nEnter number of votes (1-300):")
 
-        price = float(state.get('price', 0))
-        total = price * qty
+        from decimal import Decimal
+        from apps.payments.models import total_with_fee
+        price = Decimal(str(state.get('price', 0)))
+        base  = price * qty
+        # Same rule as the website: the voter pays base + service fee; Payment.amount stays the base.
+        total = float(base)
+        charge = float(total_with_fee(base)) if total > 0 else 0.0
         cand_name = state.get('cand_name', 'Candidate')
 
         state.update({
             'level':    next_level,
             'quantity': qty,
             'total':    total,
+            'charge':   charge,
             'network':  network,
         })
         ss(session_id, state)
 
         return cont(uid, msisdn, _fmt(
             "{c}\n{q} vote(s): GHS {t}\nPay with MoMo\n1. Confirm & Pay\n2. Cancel",
-            c=cand_name, q=qty, t=f"{total:.2f}"))
+            c=cand_name, q=qty, t=f"{charge:.2f}"))
 
     # ── Ticket sales ──────────────────────────────────────────────────────────
     TK_MAX_QTY = 10
@@ -853,7 +859,8 @@ class USSDView(View):
 
     def _initiate_payment(self, uid, msisdn, session_id, state, phone, network):
         qty   = state.get('quantity', 1)
-        total = state.get('total', 0)
+        total = state.get('total', 0)                      # base: stored on Payment.amount
+        charge = state.get('charge') or total              # base + service fee: what the phone is billed
         ref   = f'USSD-{uuid.uuid4().hex[:12].upper()}'
         cand_name = state.get('cand_name', 'Voter')
 
@@ -902,7 +909,7 @@ class USSDView(View):
 
         ok = _trigger_momo_payment(
             msisdn=phone,
-            amount=total,
+            amount=charge,
             reference=ref,
             description=f'CelerVote: {qty} vote(s) for {cand_name}',
             account_name=account_name,
@@ -921,7 +928,7 @@ class USSDView(View):
         if ok:
             return end(uid, msisdn,
                 f"Payment request sent.\n"
-                f"GHS {total:.2f}\n"
+                f"GHS {charge:.2f}\n"
                 f"Approve the MoMo prompt\nto cast {qty} vote(s).\n"
                 f"Ref: {ref[-8:]}"
             )
@@ -1008,6 +1015,11 @@ def _find_ussd_record(nalo_order_id, ref_hint):
         if rec and not (stored and nalo_order_id and stored != nalo_order_id):
             return kind, rec
     return None, None
+
+
+def _vote_charge(base):
+    from apps.payments.models import total_with_fee
+    return total_with_fee(base)
 
 
 def _nalo_confirm(order_id, min_amount):
@@ -1117,7 +1129,7 @@ def _ussd_vote_callback(payment, nalo_order_id, status, body):
         return JsonResponse({'status': 'noted'})
 
     # Never trust the callback body: confirm with Nalo that this order was really paid.
-    verdict = _nalo_confirm(data.get('nalo_order_id') or nalo_order_id, payment.amount)
+    verdict = _nalo_confirm(data.get('nalo_order_id') or nalo_order_id, _vote_charge(payment.amount))
     if verdict != 'completed':
         return _verdict_response(verdict, reference)
 
@@ -1278,7 +1290,7 @@ class CheckPaymentStatusView(View):
 
         if payment.status != Payment.Status.SUCCESS:
             oid = (payment.paystack_data or {}).get('nalo_order_id')
-            verdict = _nalo_confirm(oid, payment.amount)
+            verdict = _nalo_confirm(oid, _vote_charge(payment.amount))
             if verdict != 'completed':
                 return JsonResponse({'error': f'Payment not confirmed ({verdict})'}, status=409)
             Payment.objects.filter(pk=payment.pk).update(status=Payment.Status.SUCCESS)
